@@ -13,7 +13,14 @@ import threading
 
 from PySide6.QtCore import QSettings, Qt
 from PySide6.QtGui import QIcon
-from PySide6.QtWidgets import QApplication, QMenu, QToolBar, QWidget
+from PySide6.QtWidgets import (
+    QApplication,
+    QDialog,
+    QMenu,
+    QPushButton,
+    QToolBar,
+    QWidget,
+)
 import pytest
 
 from subsyncr.core.config import Theme
@@ -276,6 +283,31 @@ def test_settings_round_trip(qtbot, window: MainWindow) -> None:
     assert updated.sync.ffsubsync.split_penalty == 6.0
     # normalized() restores the leading dot.
     assert updated.output_suffix == ".fixed"
+
+
+def test_settings_can_clear_saved_sync_timings(
+    window: MainWindow, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    saved = window.cache.directory / "saved.npz"
+    saved.write_bytes(b"cached timings")
+    staged = window.cache.stage()
+
+    def click_clear(dialog: SettingsDialog) -> QDialog.DialogCode:
+        button = next(
+            button
+            for button in dialog.findChildren(QPushButton)
+            if button.text() == "Clear sync cache"
+        )
+        assert "stored" in dialog._cache_label.text()
+        button.click()
+        assert dialog._cache_label.text() == "Empty"
+        return QDialog.DialogCode.Rejected
+
+    monkeypatch.setattr(SettingsDialog, "exec", click_clear)
+    window.settings_action.trigger()
+
+    assert not saved.exists()
+    assert staged.exists()
 
 
 def test_settings_pgs_track_round_trip(qtbot, window: MainWindow) -> None:

@@ -7,6 +7,8 @@
 - PGS reference timings load faster from MKVs with a complete subtitle index.
   ffsubsync reads the selected track through the file's Cues and falls back to
   `ffprobe` when it can't verify that the index covers every packet.
+- **Clear sync cache** in Settings → General clears saved audio and PGS timings.
+  If jobs are running, Settings asks you to wait until they finish.
 
 ## [0.1.2] - 2026-11-20
 

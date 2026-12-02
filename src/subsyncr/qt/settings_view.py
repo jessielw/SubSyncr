@@ -7,9 +7,10 @@ costs you the configuration you had.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import replace
 
-from PySide6.QtCore import Qt, QUrl, Slot
+from PySide6.QtCore import QLocale, Qt, QUrl, Slot
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -113,12 +114,20 @@ class _OptionalDouble(QWidget):
 
 
 class SettingsDialog(QDialog):
-    def __init__(self, config: AppConfig, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        config: AppConfig,
+        parent: QWidget | None = None,
+        *,
+        clear_sync_cache: Callable[[], int | None] | None = None,
+    ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Settings")
         self.resize(*SIZE_SETTINGS)
         self._theme = ThemeManager.for_app()
         self._config = config
+        self._sync_cache = SpeechCache(speech_cache_dir())
+        self._clear_sync_cache = clear_sync_cache or self._sync_cache.clear
         # Theme changes preview live; restored if the dialog is cancelled.
         self._original_theme = config.theme
         options = config.sync
@@ -183,15 +192,17 @@ class SettingsDialog(QDialog):
         self.history_limit.setRange(0, 100000)
         self.history_limit.setValue(config.history_limit)
 
-        self.speech_cache = QCheckBox("Remember extracted speech between runs", page)
+        self.speech_cache = QCheckBox("Reuse audio and PGS timings between runs", page)
         self.speech_cache.setChecked(config.speech_cache_enabled)
         self.speech_cache.setToolTip(
-            "Subtitles queued together already share one extraction. This keeps "
-            "it on disk as well, so syncing another language for the same video "
-            "in a later session skips the audio pass entirely."
+            "Save ffsubsync's reference timings so later syncs for the same video "
+            "can reuse them."
         )
         self._cache_label = QLabel(page)
-        clear_cache = QPushButton("Clear cache", page)
+        clear_cache = QPushButton("Clear sync cache", page)
+        clear_cache.setToolTip(
+            "Delete saved audio and PGS timings now. The next sync reads them again."
+        )
         clear_cache.clicked.connect(self._clear_cache)
         if self._theme is not None:
             self._theme.register(clear_cache, Icon.CLEAR)
@@ -210,7 +221,7 @@ class SettingsDialog(QDialog):
         form.addRow("Output suffix", self.output_suffix)
         form.addRow("History entries to keep", self.history_limit)
         form.addRow("", self.speech_cache)
-        form.addRow("Speech cache", cache_row)
+        form.addRow("Sync cache", cache_row)
 
         self.log_level = QComboBox(page)
         for level in logger.LogLevel:
@@ -624,16 +635,25 @@ class SettingsDialog(QDialog):
         self._ffmpeg_status.refresh(self.ffmpeg_field.text())
 
     def _update_cache_label(self) -> None:
-        megabytes = SpeechCache(speech_cache_dir()).size_bytes() / (1024 * 1024)
-        self._cache_label.setText(f"{megabytes:.1f} MB stored")
+        try:
+            size = self._sync_cache.size_bytes()
+        except OSError:
+            self._cache_label.setText("Size unavailable")
+            return
+        self._cache_label.setText(
+            f"{QLocale().formattedDataSize(size)} stored" if size else "Empty"
+        )
 
     @Slot()
     def _clear_cache(self) -> None:
-        removed = SpeechCache(speech_cache_dir()).clear()
+        removed = self._clear_sync_cache()
         self._update_cache_label()
-        QMessageBox.information(
-            self, "Speech cache", f"Removed {removed} cached speech arrays."
-        )
+        if removed is None:
+            QMessageBox.information(
+                self,
+                "Sync cache",
+                "Wait for running jobs to finish, then clear the cache.",
+            )
 
     @Slot()
     def _open_log_folder(self) -> None:

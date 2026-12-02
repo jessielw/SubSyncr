@@ -345,6 +345,40 @@ def test_a_solo_job_still_populates_the_cache(
     assert FakeProcess.instances[0].spec["serialize_speech"] is True
 
 
+def test_clear_speech_cache_waits_for_active_workers(
+    build_queue: Callable[..., SyncQueue],
+    make_job: Callable[..., SyncJob],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    queue = build_queue()
+    first = make_job("A")
+    queue.add([first])
+    _drain(queue)
+
+    started, release = threading.Event(), threading.Event()
+    run = FakeProcess.run
+
+    def hold_worker(process: FakeProcess, **kwargs: Any) -> dict[str, SyncResult]:
+        started.set()
+        assert release.wait(5)
+        return run(process, **kwargs)
+
+    monkeypatch.setattr(FakeProcess, "run", hold_worker)
+    sibling = make_job("B")
+    sibling.reference_path = first.reference_path
+    queue.add([sibling])
+    queue.start()
+    try:
+        assert started.wait(5)
+        assert FakeProcess.instances[-1].spec["reference"].endswith(".npz")
+        assert queue.clear_speech_cache() is None
+    finally:
+        release.set()
+    _drain(queue)
+    assert queue.clear_speech_cache() == 1
+    assert queue.clear_speech_cache() == 0
+
+
 def test_subtitle_references_are_never_cached(
     build_queue: Callable[..., SyncQueue], tmp_path: Any
 ) -> None:

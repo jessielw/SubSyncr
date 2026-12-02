@@ -854,7 +854,9 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _show_settings(self) -> None:
-        dialog = SettingsDialog(self.config, self)
+        dialog = SettingsDialog(
+            self.config, self, clear_sync_cache=self.queue.clear_speech_cache
+        )
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         updated = dialog.config()

@@ -410,6 +410,13 @@ class SyncQueue:
             self._notify_queue_changed()
         return removed
 
+    def clear_speech_cache(self) -> int | None:
+        """Clear saved timings, or return None while workers may be using them."""
+        with self._lock:
+            if self._active_count:
+                return None
+            return self._cache.clear()
+
     # -- execution -------------------------------------------------------
 
     def start(self) -> None:
