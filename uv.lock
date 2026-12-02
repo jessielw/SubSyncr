@@ -245,8 +245,8 @@ wheels = [
 
 [[package]]
 name = "ffsubsync"
-version = "0.5.1.post1"
-source = { url = "https://github.com/jessielw/ffsubsync/archive/refs/tags/0.5.1.post1.tar.gz" }
+version = "0.5.1.post2"
+source = { url = "https://github.com/jessielw/ffsubsync/archive/refs/tags/0.5.1.post2.tar.gz" }
 dependencies = [
     { name = "auditok" },
     { name = "chardet" },
@@ -261,7 +261,7 @@ dependencies = [
     { name = "typing-extensions" },
     { name = "webrtcvad-wheels" },
 ]
-sdist = { hash = "sha256:d557ffa2986ebe09ac62ba3222056a2bf9e02e4be444805076d3ae646965ee3f" }
+sdist = { hash = "sha256:90acad30bbea5b4c39742f87d747dc1a631a74e2c75c4f29ebdf0267707072ce" }
 
 [package.metadata]
 requires-dist = [
@@ -739,7 +739,7 @@ dev = [
 requires-dist = [
     { name = "autosubsync", specifier = ">=1.0,<2" },
     { name = "charset-normalizer", specifier = ">=3.4,<4" },
-    { name = "ffsubsync", url = "https://github.com/jessielw/ffsubsync/archive/refs/tags/0.5.1.post1.tar.gz" },
+    { name = "ffsubsync", url = "https://github.com/jessielw/ffsubsync/archive/refs/tags/0.5.1.post2.tar.gz" },
     { name = "platformdirs", specifier = ">=4.3,<5" },
     { name = "pyside6-essentials", specifier = ">=6.8,<7" },
     { name = "pysubs2", specifier = ">=1.7,<2" },

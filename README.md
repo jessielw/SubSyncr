@@ -97,12 +97,11 @@ Example review using sample filenames. The app also has a dark theme:
 - alass publishes no macOS build, so SubSyncr cannot download it there; the app
   says so and suggests `brew install alass`. lapse covers Windows, Linux and
   macOS on both x64 and arm64.
-- PGS references come from a
-  [fork of ffsubsync](https://github.com/jessielw/ffsubsync) carrying a fix that
-  is pending upstream
-  ([smacke/ffsubsync#237](https://github.com/smacke/ffsubsync/pull/237)). The
-  pin goes away once a release includes it; until then SubSyncr ships as
-  release downloads only, not on PyPI.
+- PGS references use a [fork of ffsubsync](https://github.com/jessielw/ffsubsync)
+  that reads indexed Matroska tracks through their Cues and falls back to
+  `ffprobe`. The fork also includes the packet-duration fix pending upstream
+  ([smacke/ffsubsync#237](https://github.com/smacke/ffsubsync/pull/237)). While
+  this fork is pinned, SubSyncr is distributed through GitHub Releases only.
 
 ## Run from source
 

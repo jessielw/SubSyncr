@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- PGS reference timings load faster from MKVs with a complete subtitle index.
+  ffsubsync reads the selected track through the file's Cues and falls back to
+  `ffprobe` when it can't verify that the index covers every packet.
+
 ## [0.1.2] - 2026-11-20
 
 ### Fixed

@@ -39,12 +39,10 @@ Source = "https://github.com/jessielw/SubSyncr"
 subsyncr = "subsyncr.__main__:main"
 
 [tool.uv.sources]
-# TEMPORARY: the PGS reference fix (MKV packets with no duration) is in
-# smacke/ffsubsync#237 and not yet released. Drop this block once a release
-# includes it. A tagged tarball rather than a git source: uv clones submodules,
-# and ffsubsync's test-data submodule is private. The tag gives versioneer a
-# real version (0.5.1.post1) instead of 0+unknown.
-ffsubsync = { url = "https://github.com/jessielw/ffsubsync/archive/refs/tags/0.5.1.post1.tar.gz" }
+# The fork includes the PGS packet-duration fix (smacke/ffsubsync#237) and the
+# indexed Matroska PGS reader from pgs-matroska-cues. The tagged archive gives
+# Versioneer a package version and avoids cloning the private test-data submodule.
+ffsubsync = { url = "https://github.com/jessielw/ffsubsync/archive/refs/tags/0.5.1.post2.tar.gz" }
 
 [dependency-groups]
 dev = [
