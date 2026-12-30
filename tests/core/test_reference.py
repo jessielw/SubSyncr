@@ -15,6 +15,7 @@ import pytest
 from subsyncr.core import embedded, queue as queue_module, reference
 from subsyncr.core.config import AppConfig
 from subsyncr.core.embedded import Track
+from subsyncr.core.engine import first_capable
 from subsyncr.core.engines import EngineId
 from subsyncr.core.models import (
     JobStatus,
@@ -27,7 +28,7 @@ from subsyncr.core.models import (
 from subsyncr.core.queue import SyncQueue
 from subsyncr.core.speech_cache import SpeechCache
 from subsyncr.core.store import JobStore
-from subsyncr.core.worker import EventChannel, use_pgs_reference
+from subsyncr.core.worker import EventChannel, use_embedded_reference, use_pgs_reference
 
 PGS = "hdmv_pgs_subtitle"
 
@@ -62,8 +63,8 @@ def test_pgs_off_means_audio() -> None:
     assert chosen.kind is ReferenceKind.AUDIO
 
 
-def test_no_pgs_track_means_audio() -> None:
-    chosen = reference.choose([Track(index=0, codec="subrip")], _options(), "en")
+def test_no_supported_subtitle_track_means_audio() -> None:
+    chosen = reference.choose([Track(index=0, codec="dvd_subtitle")], _options(), "en")
     assert chosen is not None
     assert chosen.kind is ReferenceKind.AUDIO
 
@@ -241,6 +242,34 @@ def test_choosing_a_track_requeues_a_failed_job(
     assert done.reference_track != pick
 
 
+def test_batch_reference_edit_is_visible_as_one_change(
+    build_queue: Callable[[], SyncQueue], tmp_path: Path
+) -> None:
+    queue = build_queue()
+    first, second, started = [_job(tmp_path, tag) for tag in ("en", "es", "ja")]
+    first.status = second.status = JobStatus.FAILED
+    started.status = JobStatus.RUNNING
+    queue.add([first, second, started])
+    expected = dict.fromkeys([first.id, second.id, started.id], JobStatus.FAILED)
+    english = ReferenceTrack(ReferenceKind.PGS, 2, "eng", chosen=True)
+    spanish = ReferenceTrack(ReferenceKind.PGS, 3, "spa", chosen=True)
+    observed = []
+    queue.callbacks = queue_module.QueueCallbacks(
+        job_changed=lambda _: observed.append(
+            (first.reference_track, second.reference_track)
+        )
+    )
+    assert (
+        queue.set_references(
+            {first.id: english, second.id: spanish, started.id: english},
+            expected=expected,
+        )
+        == 2
+    )
+    assert observed == [(english, spanish), (english, spanish)]
+    assert started.reference_track is None
+
+
 def test_automatic_resolves_again(
     build_queue: Callable[[], SyncQueue], tmp_path: Path
 ) -> None:
@@ -352,6 +381,86 @@ def test_a_chosen_audio_reference_turns_pgs_off() -> None:
     channel, _ = _channel()
     use_pgs_reference(spec, channel)
     assert spec["options"]["ffsubsync"]["pgs_ref_stream"] == ""
+
+
+def test_chosen_text_is_extracted_with_automatic_extraction_off(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    extracted = tmp_path / "track.srt"
+
+    def extract(_: Path, track: Track, workdir: Path, ffmpeg_path: str) -> Path:
+        assert track.index == 5
+        return extracted
+
+    monkeypatch.setattr(embedded, "extract_to", extract)
+    spec = _spec(ReferenceTrack(ReferenceKind.TEXT, 5, "eng", chosen=True))
+    channel, _ = _channel()
+    assert use_embedded_reference(spec, channel, tmp_path) == extracted
+    assert spec["reference"] == str(extracted)
+
+
+def test_chosen_text_extraction_failure_names_the_requested_stream(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def fail(*_: object) -> Path:
+        raise embedded.ExtractionError("stream missing")
+
+    monkeypatch.setattr(embedded, "extract_to", fail)
+    spec = _spec(ReferenceTrack(ReferenceKind.TEXT, 5, "eng", chosen=True))
+    channel, _ = _channel()
+    with pytest.raises(embedded.ExtractionError, match=r"s:5.*stream missing"):
+        use_embedded_reference(spec, channel, tmp_path)
+
+
+def test_explicit_pgs_routes_only_to_ffsubsync(tmp_path: Path) -> None:
+    job = _job(tmp_path, "en")
+    job.options.engine = EngineId.ALASS
+    job.options.fallback_chain = (EngineId.AUTOSUBSYNC, EngineId.FFSUBSYNC)
+    job.reference_track = ReferenceTrack(ReferenceKind.PGS, 3, chosen=True)
+    assert first_capable(job) is EngineId.FFSUBSYNC
+    job.options.fallback_chain = (EngineId.AUTOSUBSYNC,)
+    assert first_capable(job) is None
+
+
+def test_automatic_skips_partial_tracks_even_when_the_language_matches() -> None:
+    partial = Track(0, PGS, "eng", "Signs & Songs")
+    full = Track(1, PGS, "jpn", "Full dialogue")
+    assert reference.choose([partial, full], _options(), "en") == ReferenceTrack.audio()
+    assert reference.choose([partial, full], _options(), None) == reference.from_track(
+        full
+    )
+    assert reference.choose([partial], _options(), "en") == ReferenceTrack.audio()
+
+
+def test_automatic_prefers_full_english_text_for_bracket_tagged_subtitle() -> None:
+    from subsyncr.core.language import parse_subtitle_tags
+
+    signs = Track(0, "ass", "eng", "Forced (Signs only)", forced=True)
+    full = Track(1, "ass", "eng", default=True)
+    sdh = Track(2, "ass", "eng", "Dubtitle (SDH)", frames=1000)
+    tracks = [signs, full, sdh, Track(3, PGS, "eng")]
+    language = parse_subtitle_tags("Show S03E06 [eng].srt").label
+    assert reference.choose(tracks, SyncOptions(), language) == reference.from_track(
+        full
+    )
+    assert reference.choose(tracks, SyncOptions(), "en (sdh)") == reference.from_track(
+        sdh
+    )
+
+
+def test_language_match_beats_preferred_track_type() -> None:
+    tracks = [Track(1, "ass", "jpn", default=True), Track(2, PGS, "eng")]
+    assert reference.choose(tracks, SyncOptions(), "en") == reference.from_track(
+        tracks[1]
+    )
+
+
+def test_automatic_respects_embedded_text_opt_out() -> None:
+    options = SyncOptions(extract_embedded=False)
+    assert (
+        reference.choose([Track(0, "ass", "eng")], options, "en")
+        == ReferenceTrack.audio()
+    )
 
 
 def test_a_message_names_the_stream_once() -> None:

@@ -46,9 +46,9 @@ import tempfile
 import threading
 from typing import Any, TextIO
 
-from subsyncr.core import engines, logger
+from subsyncr.core import engines, logger, reference
 from subsyncr.core.engines import EngineId
-from subsyncr.core.models import ReferenceKind, ReferenceTrack
+from subsyncr.core.models import ReferenceKind, ReferenceTrack, SyncOptions
 from subsyncr.core.spawn import ConsoleGuard
 
 
@@ -191,59 +191,35 @@ def use_embedded_reference(
     reference, just a slower one.
     """
     options: dict[str, Any] = spec.get("options") or {}
-    if not options.get("extract_embedded"):
+    resolved = ReferenceTrack.from_dict(spec.get("reference_track"))
+    if not options.get("extract_embedded") and not (resolved and resolved.chosen):
         return None
-    if str(spec.get("engine", "")) == EngineId.LAPSE.value:
+    if str(spec.get("engine", "")) in (
+        EngineId.LAPSE.value,
+        EngineId.AUTOSUBSYNC.value,
+    ):
         return None
 
     from subsyncr.core import embedded
     from subsyncr.core.scanner import needs_ffmpeg
 
-    reference = Path(str(spec["reference"]))
-    if not needs_ffmpeg(reference):
+    video = Path(str(spec["reference"]))
+    if not needs_ffmpeg(video):
         return None  # Already a subtitle or a cached speech array.
 
-    environment: dict[str, Any] = options.get("environment") or {}
-    resolved = ReferenceTrack.from_dict(spec.get("reference_track"))
-    if resolved is not None:
-        return _extract_resolved(spec, channel, workdir, reference, resolved)
-
-    items: list[dict[str, Any]] = list(spec.get("items") or [])
-    language = str(items[0].get("language", "")) if items else ""
-    try:
-        found = embedded.reference_from(
-            reference,
-            workdir,
-            prefer_language=language or None,
-            ffmpeg_path=str(environment.get("ffmpeg_path", "")),
-        )
-    except embedded.ExtractionError as exc:
-        channel.emit(
-            "log",
-            job_id=None,
-            level="WARNING",
-            message=f"no embedded subtitle to align against ({exc}); using the audio",
-        )
-        return None
-    if found is None:
-        channel.emit(
-            "log",
-            job_id=None,
-            level="INFO",
-            message="no text subtitle track in the reference; using the audio",
-        )
-        return None
-
-    extracted, track = found
-    label = track.language or track.title or f"track {track.index}"
-    channel.emit(
-        "log",
-        job_id=None,
-        level="INFO",
-        message=f"aligning against the embedded {label} subtitle instead of the audio",
-    )
-    spec["reference"] = str(extracted)
-    return extracted
+    if resolved is None:
+        settings = SyncOptions.from_dict(options)
+        engine = EngineId(str(spec.get("engine", EngineId.FFSUBSYNC.value)))
+        tracks = embedded.read_tracks(video, settings.environment.ffmpeg_path)
+        if tracks is None:
+            return None
+        items: list[dict[str, Any]] = list(spec.get("items") or [])
+        language = str(items[0].get("language", "")) if items else ""
+        resolved = reference.choose(tracks, settings, language, engine=engine)
+        if resolved is None:
+            return None
+        spec["reference_track"] = resolved.to_dict()
+    return _extract_resolved(spec, channel, workdir, video, resolved)
 
 
 def _extract_resolved(
@@ -271,6 +247,10 @@ def _extract_resolved(
             reference, track, workdir, str(environment.get("ffmpeg_path", ""))
         )
     except embedded.ExtractionError as exc:
+        if resolved.chosen:
+            raise embedded.ExtractionError(
+                f"Could not extract chosen {resolved.with_stream()}: {exc}"
+            ) from exc
         channel.emit(
             "log",
             job_id=None,
@@ -334,19 +314,23 @@ def use_pgs_reference(spec: dict[str, Any], channel: EventChannel) -> None:
     environment: dict[str, Any] = options.get("environment") or {}
     items: list[dict[str, Any]] = list(spec.get("items") or [])
     language = str(items[0].get("language", "")) if items else ""
-    track = embedded.choose_pgs(
+    settings = SyncOptions.from_dict(options)
+    settings.extract_embedded = False
+    track = reference.choose(
         embedded.probe_tracks(
             Path(str(spec["reference"])), str(environment.get("ffmpeg_path", ""))
         ),
+        settings,
         language or None,
+        engine=EngineId.FFSUBSYNC,
     )
-    if track is None:
+    if track is None or track.kind is not ReferenceKind.PGS:
         tuning["pgs_ref_stream"] = ""
         channel.emit(
             "log",
             job_id=None,
             level="INFO",
-            message="no PGS subtitle track in the reference; using the audio",
+            message="no usable full PGS track in the reference; using the audio",
         )
         return
     tuning["pgs_ref_stream"] = f"s:{track.index}"
@@ -371,7 +355,13 @@ def dispatch(spec: dict[str, Any], channel: EventChannel, cancel: CancelToken) -
         channel.emit("fatal", error=f"Sync engine {engine} is unavailable: {exc}")
         return 2
     with tempfile.TemporaryDirectory(prefix="subsyncr-") as scratch:
-        use_embedded_reference(spec, channel, Path(scratch))
+        from subsyncr.core.embedded import ExtractionError
+
+        try:
+            use_embedded_reference(spec, channel, Path(scratch))
+        except ExtractionError as exc:
+            channel.emit("fatal", error=str(exc))
+            return 1
         use_pgs_reference(spec, channel)
         return int(module.run_group(spec, channel, cancel))
 

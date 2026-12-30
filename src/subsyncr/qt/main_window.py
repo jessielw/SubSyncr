@@ -52,8 +52,9 @@ from subsyncr.core.config import (
     speech_cache_dir,
 )
 from subsyncr.core.embedded import IMAGE_CODECS, PGS_CODEC, Track
+from subsyncr.core.engine import can_choose_reference, first_capable
 from subsyncr.core.engines import EngineId
-from subsyncr.core.models import JobStatus, ReferenceKind, ReferenceTrack, SyncJob
+from subsyncr.core.models import JobStatus, ReferenceTrack, SyncJob
 from subsyncr.core.queue import QueueCounts, SyncQueue
 from subsyncr.core.scanner import MEDIA_EXTENSIONS, SUBTITLE_EXTENSIONS, needs_ffmpeg
 from subsyncr.core.speech_cache import SpeechCache
@@ -65,6 +66,7 @@ from subsyncr.qt.history_view import HistoryDialog
 from subsyncr.qt.icons import Icon
 from subsyncr.qt.match_view import BatchMatchDialog
 from subsyncr.qt.queue_view import COLUMN_PROGRESS, JobTableModel, JobTableView
+from subsyncr.qt.reference_view import ReferenceDialog
 from subsyncr.qt.settings_view import SettingsDialog
 from subsyncr.qt.sizing import (
     ICON_SIZE,
@@ -378,7 +380,7 @@ class MainWindow(QMainWindow):
             for job in self.model.jobs_for_rows(self.table.selected_rows())
             if job.status not in (JobStatus.RUNNING, JobStatus.SUCCEEDED)
             and needs_ffmpeg(job.reference_path)
-            and job.options.engine is not EngineId.LAPSE
+            and first_capable(job) is not None
         ]
         if not jobs:
             menu.setEnabled(False)
@@ -438,7 +440,11 @@ class MainWindow(QMainWindow):
             menu.addAction(text).setEnabled(False)
 
         offer("Automatic", None)
-        offer("Audio", ReferenceTrack.audio(chosen=True))
+        audio = ReferenceTrack.audio(chosen=True)
+        offer("Audio", audio, all(can_choose_reference(job, audio) for job in jobs))
+        menu.addAction(
+            "Review reference tracks…", lambda: self._review_queue_references(jobs)
+        )
         videos = list(dict.fromkeys(job.reference_path for job in jobs))
         ffmpeg_path = jobs[0].options.environment.ffmpeg_path
         found = {
@@ -476,7 +482,7 @@ class MainWindow(QMainWindow):
             offer(
                 f"s:{track.index}  {', '.join(details)}",
                 choice,
-                all(reference.usable(track, job.options.engine) for job in jobs),
+                all(can_choose_reference(job, choice) for job in jobs),
             )
 
     def _read_tracks_later(
@@ -543,9 +549,9 @@ class MainWindow(QMainWindow):
             }
 
             def apply(picks: dict[Path, ReferenceTrack | None] = picks) -> None:
-                for video, pick in picks.items():
-                    ids = [job.id for job in jobs if job.reference_path == video]
-                    self.queue.set_reference(ids, pick)
+                self.queue.set_references(
+                    {job.id: picks[job.reference_path] for job in jobs}
+                )
 
             checked = all(
                 job.reference_track is not None
@@ -553,8 +559,10 @@ class MainWindow(QMainWindow):
                 and job.reference_track == picks.get(job.reference_path)
                 for job in jobs
             )
-            enabled = choice.kind is ReferenceKind.TEXT or all(
-                job.options.engine is EngineId.FFSUBSYNC for job in jobs
+            enabled = all(
+                (pick := picks[job.reference_path]) is not None
+                and can_choose_reference(job, pick)
+                for job in jobs
             )
             add(f"{choice.label}  (each video's own track)", apply, checked, enabled)
 
@@ -739,6 +747,7 @@ class MainWindow(QMainWindow):
             or str(self.settings.value("match/videoFolder", "")),
             subtitle_folder=subtitle_folder
             or str(self.settings.value("match/subtitleFolder", "")),
+            read_tracks=self.queue.tracks_for,
             parent=self,
         )
 
@@ -849,6 +858,24 @@ class MainWindow(QMainWindow):
         dialog = HistoryDialog(self.store, self.config.history_limit, self)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self._queue_jobs(dialog.jobs(), "Requeued")
+
+    def _choose_references(
+        self, jobs: list[SyncJob], *, rerun: bool = False
+    ) -> dict[str, ReferenceTrack | None] | None:
+        dialog = ReferenceDialog(jobs, self.queue.tracks_for, self, rerun=rerun)
+        picks = dialog.picks() if dialog.exec() == QDialog.DialogCode.Accepted else None
+        dialog.deleteLater()
+        return picks
+
+    def _review_queue_references(self, jobs: list[SyncJob]) -> None:
+        expected = {job.id: job.status for job in jobs}
+        if (picks := self._choose_references(jobs)) is None:
+            return
+        changed = self.queue.set_references(picks, expected=expected)
+        message = f"Updated {changed} references"
+        if changed < len(picks):
+            message += f" · {len(picks) - changed} jobs no longer editable"
+        self.statusBar().showMessage(message, 6000)
 
     @Slot()
     def _show_settings(self) -> None:

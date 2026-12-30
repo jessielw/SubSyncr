@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Callable, Sequence
 import contextlib
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -19,10 +20,10 @@ import threading
 import time
 from typing import IO, Any
 
-from subsyncr.core import engines, logger, subtitles
+from subsyncr.core import engines, logger, reference, subtitles
 from subsyncr.core.engines import EngineId
 from subsyncr.core.ffmpeg import probe
-from subsyncr.core.models import JobStatus, SyncJob, SyncResult
+from subsyncr.core.models import JobStatus, ReferenceTrack, SyncJob, SyncResult
 from subsyncr.core.output import same_path
 from subsyncr.core.scanner import SUBTITLE_REFERENCE_EXTENSIONS, needs_ffmpeg
 from subsyncr.core.spawn import creation_flags
@@ -74,12 +75,25 @@ def capability_problem(job: SyncJob, engine: EngineId | None = None) -> str:
     is_subtitle = suffix in SUBTITLE_REFERENCE_EXTENSIONS
     if not spec.accepts_reference(suffix, is_subtitle=is_subtitle):
         return f"{spec.label} cannot use {job.reference_path.name} as a reference"
+    track = job.reference_track
+    if (
+        track is not None
+        and track.chosen
+        and needs_ffmpeg(job.reference_path)
+        and not reference.supports(track.kind, spec.id)
+    ):
+        return f"{spec.label} cannot use the chosen {track.with_stream()} reference"
     # A format the engine cannot read is fine as long as we can convert it on
     # the way in. Only something that is neither is a dead end.
     readable = spec.accepts_subtitle(job.subtitle_path.suffix)
     if not readable and not subtitles.convertible(job.subtitle_path):
         return f"{spec.label} cannot read {job.subtitle_path.suffix} subtitles"
     return ""
+
+
+def can_choose_reference(job: SyncJob, track: ReferenceTrack) -> bool:
+    """Can at least one configured engine honor an explicit reference?"""
+    return first_capable(replace(job, reference_track=track)) is not None
 
 
 def can_run(job: SyncJob, engine: EngineId) -> bool:

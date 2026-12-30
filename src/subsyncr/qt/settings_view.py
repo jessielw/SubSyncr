@@ -262,14 +262,12 @@ class SettingsDialog(QDialog):
         self._engine_status.setWordWrap(True)
 
         self.extract_embedded = QCheckBox(
-            "Prefer a subtitle track inside the video over its audio", page
+            "Use embedded text subtitles for Automatic references", page
         )
         self.extract_embedded.setChecked(options.extract_embedded)
         self.extract_embedded.setToolTip(
-            "When the video carries a text subtitle track, align against that "
-            "rather than detecting speech. Far faster, and usually more accurate, "
-            "because the timings are the release's own. Falls back to the audio "
-            "when there is no usable track."
+            "Prefer a full subtitle in the input subtitle's language. Text wins "
+            "when text and PGS both match. Applies to newly queued jobs."
         )
 
         self.fallback = QListWidget(page)

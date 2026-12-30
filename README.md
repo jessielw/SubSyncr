@@ -37,6 +37,8 @@ try to open it once, then allow it under System Settings → Privacy & Security 
 2. Review each proposed pair. Uncheck unwanted rows or double-click to correct a match.
 3. Queue the selected pairs and click **Start queue**. By default, results appear
    beside their inputs as `.synced.srt` (or the original supported text format).
+   You can use **Review reference tracks…** to check what each job will sync against.
+   New jobs wait for **Start queue** even if another batch is running.
 4. Check the result and play a sample before using **Overwrite**. If backup creation
    fails, the app refuses to overwrite. Failed and low-quality results keep existing
    files intact.
@@ -65,10 +67,9 @@ Example review using sample filenames. The app also has a dark theme:
   order, when one fails or returns a low-quality verdict. alass and lapse are
   standalone binaries, downloaded on first use and verified against a pinned
   SHA-256 before they ever run.
-- **Embedded references.** Use a text subtitle track already inside the video
-  as the reference instead of its audio - comparing two lists of timestamps
-  rather than decoding the film - or a PGS (Blu-ray image) track's display
-  timings with ffsubsync, picked by language when set to Auto. When the files
+- **Embedded references.** Automatic prefers full subtitle tracks that match
+  the input language. Use an embedded text track or a PGS (Blu-ray image)
+  track's display timings with ffsubsync. When the files
   you drop need an engine other than the chosen one, the job says so and a
   capable engine from the chain runs instead.
 - **The full ffsubsync option surface** - VAD backend, piecewise `--split-penalty`

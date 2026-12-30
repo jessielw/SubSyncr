@@ -39,25 +39,83 @@ def from_track(track: Track, *, chosen: bool = False) -> ReferenceTrack:
 
 
 def choose(
-    tracks: list[Track], options: SyncOptions, language: str | None
+    tracks: list[Track],
+    options: SyncOptions,
+    language: str | None,
+    *,
+    engine: EngineId | None = None,
 ) -> ReferenceTrack | None:
     """Apply the settings' rules to one video's tracks.
 
-    Same order the worker always used: an extracted text track if that is
-    enabled and one exists, then the PGS setting, then the audio. None means
-    the PGS setting is an ffmpeg specifier we cannot map to a track, so the
-    worker passes it to ffsubsync untouched.
+    An explicit PGS setting wins for ffsubsync. Otherwise prefer a full
+    subtitle in the requested language, with text first when both match.
+    None means ffsubsync must interpret the configured stream specifier.
     """
-    if options.extract_embedded:
-        text = embedded.choose(tracks, language)
-        if text is not None:
-            return from_track(text)
-    setting = options.ffsubsync.pgs_ref_stream.strip()
-    if not setting:
-        return ReferenceTrack.audio()
-    if setting == "auto":
-        pgs = embedded.choose_pgs(tracks, language)
-        return from_track(pgs) if pgs is not None else ReferenceTrack.audio()
+    engine = engine or options.engine
+    setting = (
+        options.ffsubsync.pgs_ref_stream.strip()
+        if supports(ReferenceKind.PGS, engine)
+        else ""
+    )
+    if setting and setting != "auto":
+        return _configured_pgs(tracks, setting)
+    candidates = automatic_candidates(tracks, options, language, engine)
+    best = embedded.choose(candidates, language) or embedded.choose_pgs(
+        candidates, language
+    )
+    return from_track(best) if best is not None else ReferenceTrack.audio()
+
+
+def automatic_candidates(
+    tracks: Sequence[Track],
+    options: SyncOptions,
+    language: str | None,
+    engine: EngineId,
+) -> list[Track]:
+    """Full tracks eligible for automatic selection, before ranking."""
+    wanted = canonical(language or "")
+    return [
+        track
+        for track in tracks
+        if not track.is_partial
+        and (wanted is None or canonical(track.language) == wanted)
+        and usable(track, engine)
+        and (
+            options.extract_embedded
+            if track.is_text
+            else options.ffsubsync.pgs_ref_stream.strip() == "auto"
+        )
+    ]
+
+
+def automatic_pick_reason(
+    pick: Track, alternatives: Sequence[Track], language: str | None
+) -> str:
+    same_kind = [track for track in alternatives if track.is_text == pick.is_text]
+    if not same_kind:
+        return "text preferred over PGS"
+    runner_up = max(
+        same_kind, key=lambda track: embedded.track_priority(track, language)
+    )
+    picked_rank = embedded.track_priority(pick, language)
+    runner_rank = embedded.track_priority(runner_up, language)
+    for picked, other, reason in zip(
+        picked_rank,
+        runner_rank,
+        (
+            "matching language",
+            "matching subtitle variant",
+            "default track",
+            "more events",
+        ),
+        strict=True,
+    ):
+        if picked != other:
+            return reason
+    return "first in stream order"
+
+
+def _configured_pgs(tracks: list[Track], setting: str) -> ReferenceTrack | None:
     match = _EXPLICIT_PGS.match(setting)
     if match is None:
         return None
@@ -125,14 +183,28 @@ def shared_languages(videos: Sequence[Sequence[Track]]) -> list[LanguageChoice]:
         }
 
     common = set.intersection(*(keys(tracks) for tracks in videos))
-    choices: list[LanguageChoice] = []
-    for track in videos[0]:
-        key = _language_key(track)
-        if key is None or (_kind(track), key) not in common:
-            continue
-        common.discard((_kind(track), key))
-        choices.append(LanguageChoice(_kind(track), key, track.language))
-    return choices
+    return [
+        choice
+        for choice in available_languages(videos)
+        if (choice.kind, choice.key) in common
+    ]
+
+
+def available_languages(videos: Sequence[Sequence[Track]]) -> list[LanguageChoice]:
+    """Full-track choices available on at least one video."""
+    choices: dict[tuple[ReferenceKind, str], LanguageChoice] = {}
+    for tracks in videos:
+        for track in tracks:
+            if (
+                _offerable(track)
+                and not track.is_partial
+                and (key := _language_key(track))
+            ):
+                kind = _kind(track)
+                choices.setdefault(
+                    (kind, key), LanguageChoice(kind, key, track.language)
+                )
+    return list(choices.values())
 
 
 def _offerable(track: Track) -> bool:
@@ -157,16 +229,22 @@ def usable(track: Track, engine: EngineId) -> bool:
     Only ffsubsync reads PGS timings. lapse searches embedded tracks itself, so
     nothing chosen here reaches it.
     """
+    return _offerable(track) and supports(_kind(track), engine)
+
+
+def supports(kind: ReferenceKind, engine: EngineId) -> bool:
     if engine is EngineId.LAPSE:
         return False
-    return track.is_text or engine is EngineId.FFSUBSYNC
+    if kind is ReferenceKind.PGS:
+        return engine is EngineId.FFSUBSYNC
+    if kind is ReferenceKind.TEXT:
+        return engine in (EngineId.FFSUBSYNC, EngineId.ALASS)
+    return True
 
 
 def effective(choice: ReferenceTrack, engine: EngineId) -> ReferenceTrack:
     """What an engine will actually use, given the job's choice."""
-    if choice.kind is ReferenceKind.AUDIO or engine is EngineId.LAPSE:
-        return ReferenceTrack.audio(chosen=choice.chosen)
-    if choice.kind is ReferenceKind.PGS and engine is not EngineId.FFSUBSYNC:
+    if not supports(choice.kind, engine):
         return ReferenceTrack.audio(chosen=choice.chosen)
     return choice
 

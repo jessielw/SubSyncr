@@ -76,7 +76,7 @@ def canonical(token: str) -> str | None:
     all have to compare equal, and a prefix test does not get there - ``es`` is
     not a prefix of ``spa``, nor ``ja`` of ``jpn``.
     """
-    cleaned = token.strip().lower().replace("_", "-")
+    cleaned = token.partition(" (")[0].strip().lower().replace("_", "-")
     if not cleaned:
         return None
     # "pt-BR" and "zh-Hans" carry a region or script we do not compare on.
@@ -95,6 +95,9 @@ _REGIONS = frozenset(
 # ("pt-BR"). Anchored to the end so we only ever peel tags off the tail.
 _TRAILING_TOKEN = re.compile(
     r"(?i)[._\-\s]+(?P<token>[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)?)$"
+)
+_BRACKETED_TOKEN = re.compile(
+    r"(?i)\s*(?:\[(?P<square>[a-z][a-z0-9-]*)\]|\((?P<paren>[a-z][a-z0-9-]*)\))$"
 )
 
 # Never peel more than this many trailing tokens; guards against a stem made
@@ -150,10 +153,12 @@ def parse_subtitle_tags(path: Path | str) -> SubtitleTags:
     pending_hi = False
 
     for _ in range(_MAX_TAGS):
-        match = _TRAILING_TOKEN.search(stem)
+        match = _BRACKETED_TOKEN.search(stem) or _TRAILING_TOKEN.search(stem)
         if match is None:
             break
-        base, token_region = _normalize_token(match["token"])
+        base, token_region = _normalize_token(
+            next(group for group in match.groups() if group)
+        )
 
         if base in _FORCED_TOKENS:
             forced = True

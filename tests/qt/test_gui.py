@@ -15,6 +15,7 @@ from PySide6.QtCore import QSettings, Qt
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
     QApplication,
+    QComboBox,
     QDialog,
     QMenu,
     QPushButton,
@@ -37,7 +38,7 @@ from subsyncr.core.models import (
 from subsyncr.core.queue import SyncQueue
 from subsyncr.qt.add_job import AddJobDialog
 from subsyncr.qt.main_window import MainWindow
-from subsyncr.qt.match_view import BatchMatchDialog
+from subsyncr.qt.match_view import COLUMN_TRACK as MATCH_TRACK, BatchMatchDialog
 from subsyncr.qt.queue_view import (
     COLUMN_ENGINE,
     COLUMN_LANGUAGE,
@@ -50,6 +51,7 @@ from subsyncr.qt.queue_view import (
     ROLE_PROGRESS,
     JobTableModel,
 )
+from subsyncr.qt.reference_view import ReferenceDialog
 from subsyncr.qt.settings_view import SettingsDialog
 
 
@@ -426,10 +428,10 @@ def test_adding_jobs_leaves_the_queue_idle_for_review(
     window._queue_jobs([make_job("Show.S01E01")], "Queued")
     assert started == []
     assert window.model.rowCount() == 1
+    assert window.start_action.isEnabled()
 
 
 def test_status_bar_reports_group_count_on_add(
-    assert window.start_action.isEnabled()
     window: MainWindow, make_job: Callable[..., SyncJob], monkeypatch
 ) -> None:
     monkeypatch.setattr(window.queue, "start", lambda: None)
@@ -1009,6 +1011,94 @@ def test_sync_against_reads_unknown_tracks_off_the_gui_thread(
     assert any(label.startswith("s:1") for label in labels)
     assert "Reading tracks..." not in labels
     assert probed_on and threading.main_thread() not in probed_on
+
+
+def test_batch_review_requires_an_override_for_missing_full_tracks(
+    window: MainWindow,
+    make_job: Callable[..., SyncJob],
+    monkeypatch: pytest.MonkeyPatch,
+    qtbot,
+) -> None:
+    first, second, third = [make_job(f"Show.S01E0{index}") for index in range(1, 4)]
+    codec = "hdmv_pgs_subtitle"
+    tracks = {
+        first.reference_path: [Track(3, codec, "eng", "Full dialogue", default=True)],
+        second.reference_path: [Track(1, codec, "en", "Full dialogue")],
+        third.reference_path: [Track(2, codec, "eng", "Signs", forced=True)],
+    }
+    monkeypatch.setattr(window.queue, "tracks_for", lambda path, _: tracks[path])
+
+    def review(dialog: ReferenceDialog) -> int:
+        qtbot.waitUntil(dialog.batch.isEnabled)
+        choice = dialog.batch.findText(
+            "PGS · eng · 2 of 3 videos", Qt.MatchFlag.MatchExactly
+        )
+        assert choice >= 0
+        dialog.batch.setCurrentIndex(choice)
+        assert not dialog.apply_button.isEnabled()
+        first_preview = dialog.table.item(0, 1)
+        missing_preview = dialog.table.item(2, 1)
+        assert first_preview is not None and "default" in first_preview.text()
+        assert (
+            missing_preview is not None
+            and "no usable full track" in missing_preview.text()
+        )
+        override = dialog.table.cellWidget(2, 2)
+        assert isinstance(override, QComboBox)
+        assert "forced" in override.itemText(override.count() - 1)
+        override.setCurrentIndex(override.count() - 1)
+        assert dialog.apply_button.isEnabled()
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(ReferenceDialog, "exec", review)
+    dialog = window._build_match_dialog()
+    qtbot.addWidget(dialog)
+    source = [first, second, third]
+    dialog.load_files(
+        [job.reference_path for job in source], [job.subtitle_path for job in source]
+    )
+    dialog._review_references()
+    applied = dialog.table.item(0, MATCH_TRACK)
+    assert applied is not None and "s:3" in applied.text()
+    assert [job.reference_track for job in dialog.jobs()] == [
+        ReferenceTrack(ReferenceKind.PGS, 3, "eng", "Full dialogue", chosen=True),
+        ReferenceTrack(ReferenceKind.PGS, 1, "en", "Full dialogue", chosen=True),
+        ReferenceTrack(ReferenceKind.PGS, 2, "eng", "Signs", chosen=True),
+    ]
+
+
+def test_reference_review_explains_audio_and_duplicate_tracks(
+    window: MainWindow, make_job: Callable[..., SyncJob], qtbot
+) -> None:
+    duplicate, disabled, wrong_language, unreadable = [
+        make_job(f"Show.S01E0{index}") for index in range(1, 5)
+    ]
+    jobs = [duplicate, disabled, wrong_language, unreadable]
+    for job in jobs:
+        job.language = "en"
+    disabled.options.extract_embedded = False
+    tracks = {
+        duplicate.reference_path: [
+            Track(0, "ass", "eng", "Full", default=True),
+            Track(1, "ass", "eng", "Alternate translation"),
+        ],
+        disabled.reference_path: [Track(0, "ass", "eng")],
+        wrong_language.reference_path: [Track(0, "ass", "jpn")],
+        unreadable.reference_path: None,
+    }
+    dialog = ReferenceDialog(jobs, lambda path, _: tracks[path], window)
+    qtbot.addWidget(dialog)
+    qtbot.waitUntil(dialog.batch.isEnabled)
+    assert "s:0" in dialog.preview[duplicate.id]
+    assert "default track" in dialog.preview[duplicate.id]
+    assert dialog.preview[disabled.id] == "Audio · embedded text is off"
+    assert dialog.preview[wrong_language.id] == "Audio · no usable full track for en"
+    assert "could not read tracks" in dialog.preview[unreadable.id]
+    override = dialog.table.cellWidget(0, 2)
+    assert isinstance(override, QComboBox)
+    override.setCurrentIndex(override.count() - 1)
+    assert "s:1" in dialog.preview[duplicate.id]
+    assert "other full" not in dialog.preview[duplicate.id]
 
 
 def test_queue_all_skips_episode_conflicts(

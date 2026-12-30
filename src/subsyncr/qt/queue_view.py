@@ -24,8 +24,9 @@ from PySide6.QtWidgets import (
 )
 
 from subsyncr.core import engines, reference
+from subsyncr.core.engine import first_capable
 from subsyncr.core.engines import EngineId
-from subsyncr.core.models import JobStatus, SyncJob
+from subsyncr.core.models import JobStatus, ReferenceKind, SyncJob
 from subsyncr.core.queue import SyncQueue
 from subsyncr.core.scanner import needs_ffmpeg
 from subsyncr.qt.icons import STATUS_ICONS
@@ -71,12 +72,12 @@ def track_text(job: SyncJob, resolving: bool | None = None) -> str:
     """
     if not needs_ffmpeg(job.reference_path):
         return "File"  # The reference is already a subtitle or speech array.
-    engine = job.options.engine
+    engine = _engine_for(job)
     if engine is EngineId.LAPSE:
         return "lapse decides"
     if job.reference_track is None:
         stream = job.options.ffsubsync.pgs_ref_stream.strip()
-        if stream and stream != "auto" and not job.options.extract_embedded:
+        if stream and stream != "auto" and engine is EngineId.FFSUBSYNC:
             return f"PGS · {stream}"  # A specifier passed through untouched.
         if resolving is None:
             resolving = job.status is JobStatus.QUEUED
@@ -87,7 +88,8 @@ def track_text(job: SyncJob, resolving: bool | None = None) -> str:
 def _track_tooltip(job: SyncJob, resolving: bool) -> str:
     if not needs_ffmpeg(job.reference_path):
         return "The reference is a subtitle or speech file, so it is used as is."
-    if job.options.engine is EngineId.LAPSE:
+    engine = _engine_for(job)
+    if engine is EngineId.LAPSE:
         return "lapse searches the video's subtitle tracks itself."
     track = job.reference_track
     if track is None:
@@ -97,10 +99,17 @@ def _track_tooltip(job: SyncJob, resolving: bool) -> str:
     lines: list[str] = []
     if track.index is not None:
         lines.append(f"Stream s:{track.index}")
-    shown = reference.effective(track, job.options.engine)
+    shown = reference.effective(track, engine)
     if shown != track:
         lines.append(f"{track.describe()} needs ffsubsync; this engine uses the audio")
     lines.append("Chosen by you" if track.chosen else "Picked automatically")
+    if (
+        not track.chosen
+        and track.kind is ReferenceKind.AUDIO
+        and not job.options.extract_embedded
+        and engine in (EngineId.FFSUBSYNC, EngineId.ALASS)
+    ):
+        lines.append("Automatic embedded text is off for this job.")
     lines.append("Right-click to change it.")
     return "\n".join(lines)
 
@@ -109,6 +118,8 @@ def _engine_for(job: SyncJob) -> EngineId:
     """The engine that produced the result, else the one the job will start with."""
     if job.result is not None and job.result.engine is not None:
         return job.result.engine
+    if job.reference_track is not None and job.reference_track.chosen:
+        return first_capable(job) or job.options.engine
     return job.options.engine
 
 

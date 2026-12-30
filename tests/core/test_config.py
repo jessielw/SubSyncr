@@ -35,6 +35,7 @@ def test_round_trip(tmp_path: Path) -> None:
 def test_missing_file_yields_defaults(tmp_path: Path) -> None:
     loaded = AppConfig.load(tmp_path / "absent.json")
     assert loaded.concurrency == default_concurrency()
+    assert loaded.sync.extract_embedded is True
 
 
 def test_corrupt_file_yields_defaults(tmp_path: Path) -> None:

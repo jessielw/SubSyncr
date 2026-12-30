@@ -10,9 +10,9 @@ responsible for marshalling them (see ``subsyncr.qt.bridge``).
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 import contextlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import logging
 import os
@@ -27,11 +27,19 @@ from subsyncr.core.engine import (
     EngineError,
     SyncProcess,
     build_spec,
+    can_choose_reference,
     can_run,
+    first_capable,
     validate,
 )
 from subsyncr.core.engines import EngineId
-from subsyncr.core.models import JobStatus, ReferenceTrack, SyncJob, SyncResult
+from subsyncr.core.models import (
+    JobStatus,
+    ReferenceKind,
+    ReferenceTrack,
+    SyncJob,
+    SyncResult,
+)
 from subsyncr.core.scanner import needs_ffmpeg
 from subsyncr.core.speech_cache import SpeechCache
 from subsyncr.core.store import JobStore
@@ -98,7 +106,9 @@ def _batch_key(job: SyncJob) -> str:
     # Two subtitles on one video can want different tracks (one per language),
     # and those are different extractions.
     track = job.reference_track.token if job.reference_track else ""
-    return f"{job.group_key}|{job.reference_path}|{options}|{track}"
+    chosen = job.reference_track is not None and job.reference_track.chosen
+    chain = ",".join(job.options.fallback_chain)
+    return f"{job.group_key}|{job.reference_path}|{options}|{chain}|{track}|{chosen}"
 
 
 def _cache_source(job: SyncJob) -> str:
@@ -215,6 +225,7 @@ class SyncQueue:
         self._workers: list[threading.Thread] = []
         self._active_count = 0
         self._draining = False
+        self._awaiting_start: set[str] = set()
         self._shutdown = False
         # Reference tracks are settled before a job can be claimed. One
         # resolver at a time, so a video is never probed twice concurrently.
@@ -225,7 +236,6 @@ class SyncQueue:
         self._unresolvable: set[str] = set()
         self._probers: list[threading.Thread] = []
         if self._jobs:
-        self._awaiting_start: set[str] = set()
             self._resolve_in_background()
 
     # -- inspection ------------------------------------------------------
@@ -311,6 +321,8 @@ class SyncQueue:
             return 0
         with self._editing():
             self._jobs.extend(additions)
+            if wait_for_start:
+                self._awaiting_start.update(job.id for job in additions)
             self._persist()
         self._notify_queue_changed()
         self._resolve_in_background()
@@ -321,21 +333,36 @@ class SyncQueue:
     def set_reference(
         self, job_ids: Iterable[str], track: ReferenceTrack | None
     ) -> int:
-            if wait_for_start:
-                self._awaiting_start.update(job.id for job in additions)
         """Pin what these jobs align against; None goes back to automatic.
 
         A failed, cancelled or low-quality job is queued again, since a new
         reference only means anything if it runs again. Running and succeeded
         jobs are left alone: one is mid-flight, the other is final.
         """
-        wanted = set(job_ids)
+        return self.set_references(dict.fromkeys(job_ids, track))
+
+    def set_references(
+        self,
+        picks: Mapping[str, ReferenceTrack | None],
+        *,
+        expected: Mapping[str, JobStatus] | None = None,
+    ) -> int:
+        """Apply per-job picks in one queue edit, before any can be claimed."""
         changed: list[SyncJob] = []
         with self._editing():
             for job in self._jobs:
-                if job.id not in wanted or job.status in (
+                if job.id not in picks or job.status in (
                     JobStatus.RUNNING,
                     JobStatus.SUCCEEDED,
+                ):
+                    continue
+                if expected is not None and job.status is not expected.get(job.id):
+                    continue
+                track = picks[job.id]
+                if (
+                    track is not None
+                    and track.chosen
+                    and not can_choose_reference(job, track)
                 ):
                     continue
                 job.reference_track = track
@@ -349,7 +376,7 @@ class SyncQueue:
             self._emit_job_changed(job)
         if changed:
             self._notify_queue_changed()
-            if track is None:
+            if any(picks[job.id] is None for job in changed):
                 self._resolve_in_background()
             if self._draining:
                 self._ensure_workers()
@@ -367,6 +394,7 @@ class SyncQueue:
             if not removable:
                 return 0
             self._jobs = [job for job in self._jobs if job.id not in removable]
+            self._awaiting_start.difference_update(removable)
             self._persist()
         self._notify_queue_changed()
         return len(removable)
@@ -394,7 +422,6 @@ class SyncQueue:
 
     def set_enabled(self, job_id: str, enabled: bool) -> bool:
         with self._editing():
-            self._awaiting_start.difference_update(removable)
             job = next((item for item in self._jobs if item.id == job_id), None)
             if job is None or job.status is not JobStatus.QUEUED:
                 return False
@@ -428,6 +455,7 @@ class SyncQueue:
         with self._lock:
             if self._shutdown:
                 return
+            self._awaiting_start.clear()
             self._draining = True
         self._ensure_workers()
 
@@ -455,7 +483,6 @@ class SyncQueue:
     def cancel_all(self) -> int:
         """Ask every running worker to stop. Returns without waiting for them."""
         with self._lock:
-            self._awaiting_start.clear()
             self._draining = False
             processes = list(dict.fromkeys(self._processes.values()))
         self._stop_processes(processes)
@@ -530,6 +557,9 @@ class SyncQueue:
             job for job in self._jobs if job.enabled and job.status is JobStatus.QUEUED
         ]
 
+    def _runnable(self) -> list[SyncJob]:
+        return [job for job in self._pending() if job.id not in self._awaiting_start]
+
     def _needs_resolving(self, job: SyncJob) -> bool:
         return (
             job.reference_track is None
@@ -555,11 +585,10 @@ class SyncQueue:
                 choice = (
                     None
                     if tracks is None
-                    else reference.choose(tracks, job.options, job.language)
+                    else reference.choose(
+                        tracks, job.options, job.language, engine=first_capable(job)
+                    )
                 )
-    def _runnable(self) -> list[SyncJob]:
-        return [job for job in self._pending() if job.id not in self._awaiting_start]
-
                 with self._lock:
                     if self._shutdown:
                         return
@@ -655,6 +684,7 @@ class SyncQueue:
 
     def _finish(self, group: list[SyncJob], results: dict[str, SyncResult]) -> None:
         """Write a group's outcome back and tell everyone who is listening."""
+        completed: list[tuple[SyncJob, SyncJob, SyncResult]] = []
         with self._editing():
             for job in group:
                 result = results.get(
@@ -671,13 +701,14 @@ class SyncQueue:
                 job.stage = _STAGE_BY_STATUS.get(result.status, "Finished")
                 job.last_error = result.error
                 self._processes.pop(job.id, None)
+                completed.append((job, replace(job), result))
             self._active_count -= 1
             idle = self._active_count == 0
             self._persist()
-        for job in group:
-            _log_outcome(job)
+        for job, finished, result in completed:
+            _log_outcome(finished)
             try:
-                self._store.record(job, job.result or SyncResult(job.status))
+                self._store.record(finished, result)
             except Exception:
                 _log.exception("could not record %s in history", job.subtitle_path)
             self._emit_job_changed(job)
@@ -798,6 +829,13 @@ class SyncQueue:
             self._config.speech_cache_enabled
             and engine is EngineId.FFSUBSYNC
             and needs_ffmpeg(first.reference_path)
+            # Older automatic text jobs can have cached an audio fallback under
+            # this stream. Explicit text extraction is cheap and must be exact.
+            and not (
+                first.reference_track
+                and first.reference_track.chosen
+                and first.reference_track.kind is ReferenceKind.TEXT
+            )
         )
         source = _cache_source(first)
         if caches_speech:

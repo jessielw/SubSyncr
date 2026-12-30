@@ -48,6 +48,7 @@ _log = logging.getLogger(__name__)
 _PARTIAL_TITLE = re.compile(r"\b(forced|signs?|songs?)\b", re.IGNORECASE)
 # "Full Subtitles (Signs & Songs included)" is a complete track.
 _FULL_TITLE = re.compile(r"\b(full|dialogue)\b", re.IGNORECASE)
+_SDH_TITLE = re.compile(r"\b(sdh|cc|hearing[ -]impaired|closed captions?)\b", re.I)
 
 _TIMEOUT = 120.0
 
@@ -68,6 +69,7 @@ class Track:
     forced: bool = False
     default: bool = False
     frames: int = 0
+    hearing_impaired: bool = False
 
     @property
     def is_text(self) -> bool:
@@ -81,6 +83,10 @@ class Track:
         return bool(_PARTIAL_TITLE.search(self.title)) and not _FULL_TITLE.search(
             self.title
         )
+
+    @property
+    def is_sdh(self) -> bool:
+        return self.hearing_impaired or bool(_SDH_TITLE.search(self.title))
 
 
 def probe_tracks(video: Path, ffmpeg_path: str = "") -> list[Track]:
@@ -106,7 +112,7 @@ def read_tracks(video: Path, ffmpeg_path: str = "") -> list[Track] | None:
         "s",
         "-show_entries",
         "stream=index,codec_name:stream_tags=language,title,NUMBER_OF_FRAMES"
-        ":stream_disposition=forced,default",
+        ":stream_disposition=forced,default,hearing_impaired",
         "-of",
         "json",
         str(video),
@@ -157,6 +163,7 @@ def read_tracks(video: Path, ffmpeg_path: str = "") -> list[Track] | None:
                 forced=bool(disposition.get("forced")),
                 default=bool(disposition.get("default")),
                 frames=frame_count,
+                hearing_impaired=bool(disposition.get("hearing_impaired")),
             )
         )
     return tracks
@@ -165,11 +172,8 @@ def read_tracks(video: Path, ffmpeg_path: str = "") -> list[Track] | None:
 def choose(tracks: list[Track], prefer_language: str | None = None) -> Track | None:
     """Pick the track most likely to be a faithful transcript of the dialogue.
 
-    In order of importance: it has to be text; a track in the same language as
-    the subtitle being synced is likeliest to share its structure; forced tracks
-    are only the foreign-dialogue lines and cover a fraction of the runtime, so
-    they are actively bad references; and between equals, the one with the most
-    events describes more of the film.
+    Prefer full tracks, then matching language and accessibility variant.
+    Default disposition and event count break ties.
 
     AutoSubSync picks by comparing timestamp counts, which needs every candidate
     extracted first. The container already knows all of this.
@@ -189,22 +193,24 @@ def choose_pgs(tracks: list[Track], prefer_language: str | None = None) -> Track
 
 
 def _best(tracks: list[Track], prefer_language: str | None) -> Track | None:
-    if not tracks:
-        return None
+    return max(
+        (track for track in tracks if not track.is_partial),
+        key=lambda track: track_priority(track, prefer_language),
+        default=None,
+    )
+
+
+def track_priority(
+    track: Track, prefer_language: str | None
+) -> tuple[bool, bool, bool, int]:
     wanted = canonical(prefer_language or "")
-
-    def rank(track: Track) -> tuple[int, int, int, int]:
-        language_match = (
-            1 if wanted is not None and canonical(track.language) == wanted else 0
-        )
-        return (
-            language_match,
-            0 if track.is_partial else 1,
-            1 if track.default else 0,
-            track.frames,
-        )
-
-    return max(tracks, key=rank)
+    wants_sdh = bool(_SDH_TITLE.search((prefer_language or "").partition(" (")[2]))
+    return (
+        wanted is not None and canonical(track.language) == wanted,
+        track.is_sdh == wants_sdh,
+        track.default,
+        track.frames,
+    )
 
 
 def extract(

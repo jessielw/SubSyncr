@@ -445,7 +445,7 @@ class SyncOptions:
     environment: EnvironmentOptions = field(default_factory=EnvironmentOptions)
     # Pull an embedded subtitle track out of the video and align against that
     # instead of its audio. Far cheaper than speech detection when it works.
-    extract_embedded: bool = False
+    extract_embedded: bool = True
     ffsubsync: FFSubSyncOptions = field(default_factory=FFSubSyncOptions)
     alass: AlassOptions = field(default_factory=AlassOptions)
     lapse: LapseOptions = field(default_factory=LapseOptions)

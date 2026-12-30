@@ -36,12 +36,14 @@ from subsyncr.core.engine import capability_problem, first_capable
 from subsyncr.core.engines import EngineId
 from subsyncr.core.language import parse_subtitle_tags
 from subsyncr.core.matcher import DEFAULT_THRESHOLD, MatchPlan, propose_matches
-from subsyncr.core.models import MatchMethod, SyncJob, SyncOptions
+from subsyncr.core.models import MatchMethod, ReferenceTrack, SyncJob, SyncOptions
 from subsyncr.core.planner import build_job, group_key_for
-from subsyncr.core.scanner import scan_references, scan_subtitles
+from subsyncr.core.reference import TrackProbe
+from subsyncr.core.scanner import needs_ffmpeg, scan_references, scan_subtitles
 from subsyncr.qt import recent
 from subsyncr.qt.icons import Icon
 from subsyncr.qt.palette import ambiguous_color, unmatched_color
+from subsyncr.qt.reference_view import ReferenceDialog, TrackReader
 from subsyncr.qt.sizing import SIZE_MATCH, SPACING
 from subsyncr.qt.theme import ThemeManager
 from subsyncr.qt.widgets import (
@@ -59,6 +61,7 @@ COLUMN_LANGUAGE = 3
 COLUMN_METHOD = 4
 COLUMN_CONFIDENCE = 5
 COLUMN_NOTES = 6
+COLUMN_TRACK = 7
 
 
 def _plan(references: list[Path], subtitles: list[Path], threshold: float) -> MatchPlan:
@@ -98,6 +101,7 @@ class BatchMatchDialog(QDialog):
         output_suffix: str = ".synced",
         video_folder: str = "",
         subtitle_folder: str = "",
+        read_tracks: TrackReader | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -106,6 +110,10 @@ class BatchMatchDialog(QDialog):
         self._options = options
         self._output_suffix = output_suffix
         self._rows: list[_Row] = []
+        self._read_tracks = read_tracks or TrackProbe().tracks
+        self._references: dict[
+            tuple[Path, Path], tuple[ReferenceTrack | None, str]
+        ] = {}
         self._extra_note = ""
 
         self.video_folder = PathField(caption="Select the video folder", parent=self)
@@ -171,9 +179,18 @@ class BatchMatchDialog(QDialog):
         scan_row.addWidget(scan_button)
         source_layout.addLayout(scan_row)
 
-        self.table = QTableWidget(0, 7, self)
+        self.table = QTableWidget(0, 8, self)
         self.table.setHorizontalHeaderLabels(
-            ("Queue", "Video", "Subtitle", "Language", "Method", "Match", "Notes")
+            (
+                "Queue",
+                "Video",
+                "Subtitle",
+                "Language",
+                "Method",
+                "Match",
+                "Notes",
+                "Reference track",
+            )
         )
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
@@ -189,7 +206,7 @@ class BatchMatchDialog(QDialog):
             COLUMN_CONFIDENCE,
         ):
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
-        for column in (COLUMN_VIDEO, COLUMN_SUBTITLE, COLUMN_NOTES):
+        for column in (COLUMN_VIDEO, COLUMN_SUBTITLE, COLUMN_NOTES, COLUMN_TRACK):
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.Stretch)
 
         self._choose_button = QPushButton("Choose subtitle...", self)
@@ -203,6 +220,9 @@ class BatchMatchDialog(QDialog):
         self._include_all_button.clicked.connect(lambda: self._set_include_all(True))
         self._exclude_all_button = QPushButton("Queue none", self)
         self._exclude_all_button.clicked.connect(lambda: self._set_include_all(False))
+        self._reference_button = QPushButton("Review reference tracks…", self)
+        self._reference_button.setEnabled(False)
+        self._reference_button.clicked.connect(self._review_references)
 
         actions = QHBoxLayout()
         for button in (
@@ -210,6 +230,7 @@ class BatchMatchDialog(QDialog):
             self._clear_button,
             self._include_all_button,
             self._exclude_all_button,
+            self._reference_button,
         ):
             actions.addWidget(button)
         actions.addStretch(1)
@@ -235,7 +256,7 @@ class BatchMatchDialog(QDialog):
         layout.addWidget(buttons)
         self._update_row_actions()
         # Connected last: the summary reads the table and the OK button.
-        self.engine.currentIndexChanged.connect(self._update_summary)
+        self.engine.currentIndexChanged.connect(self._engine_changed)
 
     def _options_for_engine(self) -> SyncOptions:
         return self._options.with_engine(self.engine.engine())
@@ -344,6 +365,14 @@ class BatchMatchDialog(QDialog):
         self.table.blockSignals(False)
 
     def _fill_row(self, index: int, row: _Row) -> None:
+        label = ""
+        if row.subtitle is not None:
+            if needs_ffmpeg(row.video):
+                _, label = self._references.get(
+                    (row.video, row.subtitle), (None, "Automatic")
+                )
+            else:
+                label = "File"
         cells = {
             COLUMN_VIDEO: (row.video.name, str(row.video)),
             COLUMN_SUBTITLE: (
@@ -357,6 +386,7 @@ class BatchMatchDialog(QDialog):
                 "",
             ),
             COLUMN_NOTES: ("; ".join(row.reasons), "\n".join(row.reasons)),
+            COLUMN_TRACK: (label, label),
         }
         for column, (text, tooltip) in cells.items():
             item = QTableWidgetItem(text)
@@ -382,6 +412,32 @@ class BatchMatchDialog(QDialog):
         super().changeEvent(event)
 
     # -- editing ---------------------------------------------------------
+
+    @Slot()
+    def _engine_changed(self) -> None:
+        if self._references:
+            self._references.clear()
+            self._recolor_rows()
+            self._extra_note = " · Engine changed. Review reference tracks again."
+        self._update_summary()
+
+    @Slot()
+    def _review_references(self) -> None:
+        jobs = [job for job in self.jobs() if needs_ffmpeg(job.reference_path)]
+        if not jobs:
+            return
+        dialog = ReferenceDialog(jobs, self._read_tracks, self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            picks = dialog.picks()
+            for job in jobs:
+                self._references[job.reference_path, job.subtitle_path] = (
+                    picks[job.id],
+                    dialog.preview[job.id],
+                )
+            self._recolor_rows()
+            self._extra_note = ""
+            self._update_summary()
+        dialog.deleteLater()
 
     @Slot()
     def _item_changed(self, item: QTableWidgetItem) -> None:
@@ -412,6 +468,8 @@ class BatchMatchDialog(QDialog):
             return
         recent.remember(selected)
         chosen = Path(selected)
+        if row.subtitle is not None and row.subtitle != chosen:
+            self._references.pop((row.video, row.subtitle), None)
         row.subtitle = chosen
         row.language = parse_subtitle_tags(chosen).label or None
         row.method = MatchMethod.MANUAL
@@ -425,6 +483,8 @@ class BatchMatchDialog(QDialog):
     def _clear_selected(self) -> None:
         for index in self._current_rows():
             row = self._rows[index]
+            if row.subtitle is not None:
+                self._references.pop((row.video, row.subtitle), None)
             row.subtitle = None
             row.language = None
             row.method = MatchMethod.UNMATCHED
@@ -475,11 +535,14 @@ class BatchMatchDialog(QDialog):
             and row.ambiguous
             and row.method is not MatchMethod.CONFLICT
         )
+        conflicts = sum(row.method is MatchMethod.CONFLICT for row in self._rows)
         parts = [f"{queued} of {len(self._rows)} pairings will be queued"]
         if unmatched:
             parts.append(f"{unmatched} videos unmatched")
         if ambiguous:
             parts.append(f"{ambiguous} need a second look")
+        if conflicts:
+            parts.append(f"{conflicts} episode or date conflicts")
         engine = engines.get(self.engine.engine()).label
         if stranded:
             parts.append(f"{stranded} skipped: no engine can sync them")
@@ -490,6 +553,12 @@ class BatchMatchDialog(QDialog):
             )
         self.summary.setText("  -  ".join(parts) + self._extra_note)
         self._ok_button.setEnabled(queued > 0)
+        self._reference_button.setEnabled(
+            any(
+                needs_ffmpeg(job.reference_path) and first_capable(job) is not None
+                for job in candidates
+            )
+        )
         self._update_row_actions()
 
     # -- result ----------------------------------------------------------
@@ -512,17 +581,16 @@ class BatchMatchDialog(QDialog):
             if not row.include or row.subtitle is None:
                 continue
             key = keys.setdefault(row.video, group_key_for(row.video))
-            jobs.append(
-                build_job(
-                    row.video,
-                    row.subtitle,
-                    options,
-                    output_suffix=self._output_suffix,
-                    language=row.language,
-                    group_key=key,
-                )
+            job = build_job(
+                row.video,
+                row.subtitle,
+                options,
+                output_suffix=self._output_suffix,
+                language=row.language,
+                group_key=key,
             )
+            job.reference_track, _ = self._references.get(
+                (row.video, row.subtitle), (None, "")
+            )
+            jobs.append(job)
         return jobs
-        conflicts = sum(row.method is MatchMethod.CONFLICT for row in self._rows)
-        if conflicts:
-            parts.append(f"{conflicts} episode or date conflicts")

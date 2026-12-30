@@ -6,6 +6,7 @@ from collections.abc import Iterable
 import hashlib
 from pathlib import Path
 
+from subsyncr.core.language import parse_subtitle_tags
 from subsyncr.core.models import (
     MatchResult,
     SyncJob,
@@ -41,7 +42,11 @@ def build_job(
         subtitle_path=subtitle,
         output_path=resolve_output(video, subtitle, options.files, output_suffix),
         options=options.copy(),
-        language=language,
+        language=(
+            language
+            if language is not None
+            else parse_subtitle_tags(subtitle).label or None
+        ),
         group_key=group_key if group_key is not None else group_key_for(video),
     )
 
