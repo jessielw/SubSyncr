@@ -1,5 +1,32 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- **Review reference tracks** previews each video's exact subtitle stream, title,
+  language, and flags. Apply a shared text or PGS choice across a batch and resolve
+  missing matches per video.
+- The reference preview explains audio fallbacks, flags unreadable track metadata,
+  and shows why Automatic picked one track when several full tracks share a language.
+- Rerun completed jobs with another track from the queue or History. Reruns write a
+  separate `.resync` file. You can also start a new job using a completed subtitle
+  as its reference.
+
+### Changed
+
+- New jobs wait for **Start queue**, even while another batch is running.
+- Automatic references prefer full embedded subtitles in the input language by
+  default. Matching recognizes bracketed tags such as `[eng]` and prefers the
+  matching accessibility variant when both regular and SDH tracks are available.
+- Suggested pairs with conflicting episode numbers or air dates stay unchecked.
+  **Queue all matched** and CLI batches skip these pairs.
+
+### Fixed
+
+- Explicit text-track choices work with automatic embedded text disabled, and
+  fallback engines must support the source selected for the job.
+
 ## [0.1.3] - 2026-12-2
 
 ### Changed
