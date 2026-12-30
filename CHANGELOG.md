@@ -16,6 +16,8 @@
 - **Preview timing** from the queue or History compares original and synced cue
   times near the beginning, middle, and end of a completed text subtitle.
   In-place results use the saved original backup when available.
+- **Review uncertain matches** filters the batch review to close fuzzy matches
+  and episode or date conflicts while preserving which pairings are checked.
 
 ### Changed
 
@@ -28,11 +30,17 @@
   matching accessibility variant when both regular and SDH tracks are available.
 - Suggested pairs with conflicting episode numbers or air dates stay unchecked.
   **Queue all matched** and CLI batches skip these pairs.
+- Select a successful job to show **Preview timing** and **Open output folder**
+  below the queue.
+- **Add job** and **Match folders** warn when selected media needs missing
+  FFmpeg tools and identify existing output files before queueing.
 
 ### Fixed
 
 - Explicit text-track choices work with automatic embedded text disabled, and
   fallback engines must support the source selected for the job.
+- Changing scan inputs clears the previous pairings. An empty scan leaves
+  nothing to queue.
 
 ## [0.1.3] - 2026-12-2
 

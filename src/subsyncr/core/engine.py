@@ -124,18 +124,29 @@ def routing_notice(job: SyncJob) -> str:
     return f"{problem}; {engines.get(engine).label} will run instead."
 
 
+def existing_output_problem(job: SyncJob) -> str:
+    """Describe an existing destination the job is not allowed to replace."""
+    if (
+        not job.options.files.overwrite_input
+        and not job.options.files.replace_output
+        and (job.output_path.exists() or job.output_path.is_symlink())
+    ):
+        return f"Output already exists: {job.output_path}"
+    return ""
+
+
+def requires_ffmpeg(job: SyncJob, engine: EngineId) -> bool:
+    return engines.get(engine).needs_ffmpeg and needs_ffmpeg(job.reference_path)
+
+
 def validate(job: SyncJob) -> None:
     """Reject jobs that cannot possibly succeed, before spending a process."""
     if not job.reference_path.is_file():
         raise EngineError(f"Reference file is missing: {job.reference_path}")
     if not job.subtitle_path.is_file():
         raise EngineError(f"Subtitle file is missing: {job.subtitle_path}")
-    if (
-        not job.options.files.overwrite_input
-        and job.output_path.exists()
-        and not job.options.files.replace_output
-    ):
-        raise EngineError(f"Output already exists: {job.output_path}")
+    if problem := existing_output_problem(job):
+        raise EngineError(problem)
     if same_path(job.effective_output, job.reference_path):
         raise EngineError("Output would overwrite the reference file")
     if not job.options.files.overwrite_input and same_path(
@@ -146,8 +157,7 @@ def validate(job: SyncJob) -> None:
     engine = first_capable(job)
     if engine is None:
         raise EngineError(capability_problem(job))
-    spec = engines.get(engine)
-    if spec.needs_ffmpeg and needs_ffmpeg(job.reference_path):
+    if requires_ffmpeg(job, engine):
         status = probe(job.options.environment.ffmpeg_path)
         if not status.ready:
             raise EngineError(status.message)

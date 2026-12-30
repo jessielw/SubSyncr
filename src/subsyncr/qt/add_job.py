@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import Slot
+from PySide6.QtCore import Qt, Slot
 from PySide6.QtWidgets import (
     QCheckBox,
     QDialog,
@@ -16,8 +16,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from subsyncr.core.engine import first_capable, routing_notice
+from subsyncr.core.engine import (
+    existing_output_problem,
+    first_capable,
+    requires_ffmpeg,
+    routing_notice,
+)
 from subsyncr.core.engines import EngineId
+from subsyncr.core.ffmpeg import probe
 from subsyncr.core.language import parse_subtitle_tags
 from subsyncr.core.models import SyncJob, SyncOptions, default_output_for
 from subsyncr.core.planner import build_job
@@ -67,6 +73,7 @@ class AddJobDialog(QDialog):
         )
         self.output = QLineEdit(self)
         self.output.textEdited.connect(self._mark_output_edited)
+        self.output.textChanged.connect(self._validate)
         self.overwrite = QCheckBox("Write over the input subtitle", self)
         self.overwrite.toggled.connect(self._overwrite_toggled)
         self.backup = QCheckBox("Keep a .bak copy of the original", self)
@@ -75,6 +82,7 @@ class AddJobDialog(QDialog):
         self.overwrite.toggled.connect(self.backup.setEnabled)
         self.replace = QCheckBox("Allow replacing an existing output", self)
         self.replace.setChecked(options.files.replace_output)
+        self.replace.toggled.connect(self._validate)
         self.fast_mode = QCheckBox(
             "Fast mode - sample the audio instead of reading the whole file", self
         )
@@ -84,13 +92,14 @@ class AddJobDialog(QDialog):
             "fallback. Adjust the segment count in Settings > ffsubsync."
         )
         self.hint = QLabel(self)
+        self.hint.setTextFormat(Qt.TextFormat.PlainText)
         self.hint.setWordWrap(True)
 
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
             parent=self,
         )
-        buttons.accepted.connect(self.accept)
+        buttons.accepted.connect(self._accept_job)
         buttons.rejected.connect(self.reject)
         self._ok = buttons.button(QDialogButtonBox.StandardButton.Ok)
 
@@ -165,20 +174,40 @@ class AddJobDialog(QDialog):
         if subtitle is not None and subtitle.suffix.casefold() == ".sub":
             # It just lands as .srt.
             notes.append(_SUB_FORMAT_NOTE)
-        if reference is not None and subtitle is not None:
-            # Only the file types matter here, so no output or group is worked
-            # out - both touch the disk, and the path may still be half-typed.
-            probe = SyncJob(
+        if not problems and reference is not None and subtitle is not None:
+            candidate = SyncJob(
                 reference_path=reference,
                 subtitle_path=subtitle,
-                output_path=subtitle,
+                output_path=Path(self.output.text().strip()),
                 options=self._options_for_engine(),
             )
-            if notice := routing_notice(probe):
-                target = problems if first_capable(probe) is None else notes
+            candidate.options.files.overwrite_input = self.overwrite.isChecked()
+            candidate.options.files.replace_output = self.replace.isChecked()
+            engine = first_capable(candidate)
+            if notice := routing_notice(candidate):
+                target = problems if engine is None else notes
                 target.append(notice)
+            if problem := existing_output_problem(candidate):
+                problems.append(
+                    f"{problem}. Choose another output or allow replacing it."
+                )
+            if engine is not None and requires_ffmpeg(candidate, engine):
+                tools = probe(candidate.options.environment.ffmpeg_path)
+                if not tools.ready:
+                    notes.append(f"{tools.message}. Set the FFmpeg folder in Settings.")
+                elif not tools.has_ffprobe:
+                    notes.append(
+                        "ffprobe is missing. Track detection and progress "
+                        "may be limited."
+                    )
         self.hint.setText(" ".join(problems + notes))
         self._ok.setEnabled(not problems)
+
+    @Slot()
+    def _accept_job(self) -> None:
+        self._validate()
+        if self._ok.isEnabled():
+            self.accept()
 
     def job(self) -> SyncJob:
         reference = Path(self.reference.text())

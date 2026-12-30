@@ -18,8 +18,10 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QMenu,
+    QMessageBox,
     QPushButton,
     QToolBar,
+    QToolButton,
     QWidget,
 )
 import pytest
@@ -39,7 +41,12 @@ from subsyncr.core.queue import SyncQueue
 from subsyncr.qt.add_job import AddJobDialog
 from subsyncr.qt.history_view import HistoryDialog
 from subsyncr.qt.main_window import MainWindow
-from subsyncr.qt.match_view import COLUMN_TRACK as MATCH_TRACK, BatchMatchDialog
+from subsyncr.qt.match_view import (
+    COLUMN_INCLUDE as MATCH_INCLUDE,
+    COLUMN_NOTES as MATCH_NOTES,
+    COLUMN_TRACK as MATCH_TRACK,
+    BatchMatchDialog,
+)
 from subsyncr.qt.queue_view import (
     COLUMN_ENGINE,
     COLUMN_LANGUAGE,
@@ -162,6 +169,7 @@ def test_preview_timing_opens_from_queue_and_history(
     window.queue.add([job])
     window.table.selectRow(0)
     assert not window.preview_timing_action.isEnabled()
+    assert window.result_actions.isHidden()
 
     job.status = JobStatus.SUCCEEDED
     window.store.record(job, SyncResult(status=JobStatus.SUCCEEDED))
@@ -179,7 +187,23 @@ def test_preview_timing_opens_from_queue_and_history(
         return QDialog.DialogCode.Rejected
 
     monkeypatch.setattr(TimingPreviewDialog, "exec", preview)
-    window.preview_timing_action.trigger()
+    assert not window.result_actions.isHidden()
+    buttons = {
+        button.defaultAction(): button
+        for button in window.result_actions.findChildren(QToolButton)
+    }
+    buttons[window.preview_timing_action].click()
+    opened: list[Path] = []
+
+    def open_folder(url: QUrl) -> bool:
+        opened.append(Path(url.toLocalFile()))
+        return True
+
+    monkeypatch.setattr(QDesktopServices, "openUrl", open_folder)
+    buttons[window.open_folder_action].click()
+    assert opened == [job.effective_output.parent]
+    window.table.clearSelection()
+    assert window.result_actions.isHidden()
     history = HistoryDialog(window.store, window.config.history_limit, window)
     qtbot.addWidget(history)
     history.table.selectRow(0)
@@ -356,6 +380,116 @@ def test_match_dialog_cannot_queue_an_unmatched_video(
     dialog.scan()
     assert dialog.jobs() == []
     assert dialog._ok_button.isEnabled() is False
+
+
+def test_match_dialog_clears_stale_scan_results(
+    qtbot, media_tree, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = media_tree(["Show.S01E01.mkv", "Show.S01E01.en.srt"])
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    monkeypatch.setattr(
+        QMessageBox, "information", lambda *args: QMessageBox.StandardButton.Ok
+    )
+    dialog = BatchMatchDialog(SyncOptions(), video_folder=str(folder))
+    qtbot.addWidget(dialog)
+    dialog.scan()
+    assert dialog._ok_button.isEnabled()
+
+    dialog.threshold.setValue(dialog.threshold.value() - 1)
+    assert not dialog._ok_button.isEnabled()
+    assert dialog.jobs() == []
+    dialog.scan()
+    assert dialog._ok_button.isEnabled()
+
+    dialog.video_folder.set_text(str(empty))
+    assert not dialog._ok_button.isEnabled()
+    dialog.scan()
+    assert dialog.table.rowCount() == 0
+    assert dialog.jobs() == []
+    assert "No video references found" in dialog.summary.text()
+
+
+def test_match_review_warns_about_tools_and_names_conflicting_destinations(
+    qtbot, media_tree, tmp_path: Path
+) -> None:
+    folder = media_tree(
+        ["Show.mkv", "Show.en.srt", "Show.en.synced.srt", "Other.mkv", "Other.srt"]
+    )
+    options = SyncOptions()
+    options.environment.ffmpeg_path = str(tmp_path / "missing-tools")
+    dialog = BatchMatchDialog(options, video_folder=str(folder))
+    qtbot.addWidget(dialog)
+    dialog.scan()
+    assert "Set the FFmpeg folder in Settings" in dialog.summary.text()
+    assert not dialog._ok_button.isEnabled()
+    row = next(
+        index
+        for index in range(dialog.table.rowCount())
+        if (note := dialog.table.item(index, MATCH_NOTES)) is not None
+        and "Show.en.synced.srt" in note.text()
+    )
+    include = dialog.table.item(row, MATCH_INCLUDE)
+    assert include is not None
+    include.setCheckState(Qt.CheckState.Unchecked)
+    assert dialog._ok_button.isEnabled()
+    assert [job.subtitle_path.name for job in dialog.jobs()] == ["Other.srt"]
+    (folder / "Other.synced.srt").touch()
+    dialog._ok_button.click()
+    assert not dialog._ok_button.isEnabled()
+
+
+def test_add_job_warns_about_tools_and_rechecks_edited_output(
+    qtbot, media_tree, tmp_path: Path
+) -> None:
+    folder = media_tree(["Show.mkv", "Show.en.srt", "Show.srt", "Existing.srt"])
+    options = SyncOptions()
+    options.environment.ffmpeg_path = str(tmp_path / "missing-tools")
+    dialog = AddJobDialog(options)
+    qtbot.addWidget(dialog)
+    dialog.reference.set_text(str(folder / "Show.mkv"))
+    dialog.subtitle.set_text(str(folder / "Show.en.srt"))
+    assert "Set the FFmpeg folder in Settings" in dialog.hint.text()
+    dialog.reference.set_text(str(folder / "Show.srt"))
+    assert "FFmpeg" not in dialog.hint.text()
+
+    dialog.output.setText(str(folder / "Existing.srt"))
+    assert "Output already exists" in dialog.hint.text()
+    assert not dialog._ok.isEnabled()
+    dialog.replace.setChecked(True)
+    assert dialog._ok.isEnabled()
+
+
+def test_uncertain_match_filter_preserves_queue_selection(qtbot, media_tree) -> None:
+    folder = media_tree(
+        [
+            "The Big Show 2020.mkv",
+            "The Big Show 2020 Part One.srt",
+            "The Big Show 2020 Part Two.srt",
+            "Other.mkv",
+            "Other.srt",
+        ]
+    )
+    dialog = BatchMatchDialog(SyncOptions(), threshold=50, video_folder=str(folder))
+    qtbot.addWidget(dialog)
+    dialog.scan()
+    jobs = [job.subtitle_path for job in dialog.jobs()]
+    assert len(jobs) > 1
+    dialog.review_filter.click()
+    assert dialog.review_filter.text() == "Show all matches"
+    visible_notes = [
+        note.text()
+        for index in range(dialog.table.rowCount())
+        if not dialog.table.isRowHidden(index)
+        and (note := dialog.table.item(index, MATCH_NOTES)) is not None
+    ]
+    assert 0 < len(visible_notes) < dialog.table.rowCount()
+    assert all("runner-up" in note for note in visible_notes)
+    assert [job.subtitle_path for job in dialog.jobs()] == jobs
+    dialog.review_filter.click()
+    assert all(
+        not dialog.table.isRowHidden(index) for index in range(dialog.table.rowCount())
+    )
 
 
 def test_settings_round_trip(qtbot, window: MainWindow) -> None:

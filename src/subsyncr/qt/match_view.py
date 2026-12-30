@@ -32,8 +32,14 @@ from PySide6.QtWidgets import (
 )
 
 from subsyncr.core import engines
-from subsyncr.core.engine import capability_problem, first_capable
+from subsyncr.core.engine import (
+    capability_problem,
+    existing_output_problem,
+    first_capable,
+    requires_ffmpeg,
+)
 from subsyncr.core.engines import EngineId
+from subsyncr.core.ffmpeg import probe
 from subsyncr.core.language import parse_subtitle_tags
 from subsyncr.core.matcher import DEFAULT_THRESHOLD, MatchPlan, propose_matches
 from subsyncr.core.models import MatchMethod, ReferenceTrack, SyncJob, SyncOptions
@@ -82,6 +88,7 @@ class _Row:
     confidence: float
     reasons: tuple[str, ...] = ()
     include: bool = True
+    existing_output: Path | None = None
 
     @property
     def ambiguous(self) -> bool:
@@ -237,11 +244,20 @@ class BatchMatchDialog(QDialog):
         self.table.itemSelectionChanged.connect(self._update_row_actions)
 
         self.summary = QLabel("Choose folders and scan.", self)
+        self.summary.setTextFormat(Qt.TextFormat.PlainText)
+        self.summary.setWordWrap(True)
+        self.review_filter = QPushButton("Review uncertain matches", self)
+        self.review_filter.setCheckable(True)
+        self.review_filter.setEnabled(False)
+        self.review_filter.toggled.connect(self._filter_changed)
+        summary_row = QHBoxLayout()
+        summary_row.addWidget(self.summary, 1)
+        summary_row.addWidget(self.review_filter)
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
             parent=self,
         )
-        buttons.accepted.connect(self.accept)
+        buttons.accepted.connect(self._accept_review)
         buttons.rejected.connect(self.reject)
         self._ok_button = buttons.button(QDialogButtonBox.StandardButton.Ok)
         self._ok_button.setText("Add to queue")
@@ -252,11 +268,16 @@ class BatchMatchDialog(QDialog):
         layout.addWidget(source_box)
         layout.addWidget(self.table, 1)
         layout.addLayout(actions)
-        layout.addWidget(self.summary)
+        layout.addLayout(summary_row)
         layout.addWidget(buttons)
         self._update_row_actions()
         # Connected last: the summary reads the table and the OK button.
         self.engine.currentIndexChanged.connect(self._engine_changed)
+        self.video_folder.edit.textChanged.connect(self._invalidate_scan)
+        self.subtitle_folder.edit.textChanged.connect(self._invalidate_scan)
+        self.recursive.toggled.connect(self._invalidate_scan)
+        self.subtitle_reference.toggled.connect(self._invalidate_scan)
+        self.threshold.valueChanged.connect(self._invalidate_scan)
 
     def _options_for_engine(self) -> SyncOptions:
         return self._options.with_engine(self.engine.engine())
@@ -285,7 +306,17 @@ class BatchMatchDialog(QDialog):
     # -- scanning --------------------------------------------------------
 
     @Slot()
+    def _invalidate_scan(self) -> None:
+        self._rows.clear()
+        self._references.clear()
+        self._extra_note = ""
+        self.table.setRowCount(0)
+        self._update_summary()
+        self.summary.setText("Scan to review pairings for these inputs.")
+
+    @Slot()
     def scan(self) -> None:
+        self._invalidate_scan()
         video_dir = Path(self.video_folder.text()) if self.video_folder.text() else None
         subtitle_text = self.subtitle_folder.text()
         if video_dir is None or not video_dir.is_dir():
@@ -323,8 +354,9 @@ class BatchMatchDialog(QDialog):
         plan = run_off_thread(work)
         if plan is None:
             kind = "subtitle" if subtitle_reference else "video"
-            self._update_summary()  # Whatever the last scan found still stands.
-            QMessageBox.information(self, "Scan", f"No {kind} references found.")
+            message = f"No {kind} references found."
+            self.summary.setText(message)
+            QMessageBox.information(self, "Scan", message)
             return
         self._show_plan(plan)
 
@@ -385,7 +417,7 @@ class BatchMatchDialog(QDialog):
                 f"{row.confidence:.0f}%" if row.subtitle else "-",
                 "",
             ),
-            COLUMN_NOTES: ("; ".join(row.reasons), "\n".join(row.reasons)),
+            COLUMN_NOTES: self._row_notes(row),
             COLUMN_TRACK: (label, label),
         }
         for column, (text, tooltip) in cells.items():
@@ -398,6 +430,15 @@ class BatchMatchDialog(QDialog):
             elif row.ambiguous:
                 item.setForeground(QBrush(ambiguous_color(self.palette())))
             self.table.setItem(index, column, item)
+
+    @staticmethod
+    def _row_notes(row: _Row) -> tuple[str, str]:
+        if row.existing_output is None:
+            return "; ".join(row.reasons), "\n".join(row.reasons)
+        return (
+            "; ".join((f"Output exists: {row.existing_output.name}", *row.reasons)),
+            "\n".join((f"Output already exists: {row.existing_output}", *row.reasons)),
+        )
 
     @Slot()
     def _recolor_rows(self) -> None:
@@ -448,7 +489,28 @@ class BatchMatchDialog(QDialog):
         self._update_summary()
 
     def _current_rows(self) -> list[int]:
-        return sorted({index.row() for index in self.table.selectedIndexes()})
+        return sorted(
+            {
+                index.row()
+                for index in self.table.selectedIndexes()
+                if not self.table.isRowHidden(index.row())
+            }
+        )
+
+    @Slot()
+    def _filter_changed(self) -> None:
+        self.table.clearSelection()
+        self._apply_filter()
+        self._update_row_actions()
+
+    def _apply_filter(self) -> None:
+        filtered = self.review_filter.isChecked()
+        for index, row in enumerate(self._rows):
+            self.table.setRowHidden(index, filtered and not row.ambiguous)
+        count = sum(row.ambiguous for row in self._rows)
+        self.review_filter.setText(
+            "Show all matches" if filtered else f"Review uncertain matches ({count})"
+        )
 
     @Slot()
     def _choose_for_current(self) -> None:
@@ -523,8 +585,14 @@ class BatchMatchDialog(QDialog):
 
     @Slot()
     def _update_summary(self) -> None:
-        candidates = self._candidates()
-        queued = sum(1 for job in candidates if first_capable(job) is not None)
+        indexed = self._candidates()
+        candidates = [job for _, job in indexed]
+        capable = [
+            (index, job, engine)
+            for index, job in indexed
+            if (engine := first_capable(job)) is not None
+        ]
+        queued = len(capable)
         rerouted = [job for job in candidates if capability_problem(job)]
         stranded = sum(1 for job in rerouted if first_capable(job) is None)
         unmatched = sum(1 for row in self._rows if row.subtitle is None)
@@ -536,6 +604,10 @@ class BatchMatchDialog(QDialog):
             and row.method is not MatchMethod.CONFLICT
         )
         conflicts = sum(row.method is MatchMethod.CONFLICT for row in self._rows)
+        self.review_filter.setEnabled(bool(ambiguous or conflicts))
+        if not (ambiguous or conflicts):
+            self.review_filter.setChecked(False)
+        self._apply_filter()
         parts = [f"{queued} of {len(self._rows)} pairings will be queued"]
         if unmatched:
             parts.append(f"{unmatched} videos unmatched")
@@ -551,8 +623,33 @@ class BatchMatchDialog(QDialog):
                 f"{len(rerouted) - stranded} will use a fallback: {engine} "
                 "cannot handle them"
             )
+        output_problems = {
+            index: job.output_path
+            for index, job, _ in capable
+            if existing_output_problem(job)
+        }
+        self._update_output_notes(output_problems)
+        if output_problems:
+            parts[0] = f"{queued} of {len(self._rows)} pairings selected for queueing"
+            instruction = (
+                "Show all matches and uncheck the affected pairings."
+                if self.review_filter.isChecked()
+                else "See Notes and uncheck the affected pairings."
+            )
+            parts.append(f"{len(output_problems)} outputs already exist. {instruction}")
+        media = next(
+            (job for _, job, engine in capable if requires_ffmpeg(job, engine)), None
+        )
+        if media is not None:
+            tools = probe(media.options.environment.ffmpeg_path)
+            if not tools.ready:
+                parts.append(f"{tools.message}. Set the FFmpeg folder in Settings.")
+            elif not tools.has_ffprobe:
+                parts.append(
+                    "ffprobe is missing. Track detection and progress may be limited."
+                )
         self.summary.setText("  -  ".join(parts) + self._extra_note)
-        self._ok_button.setEnabled(queued > 0)
+        self._ok_button.setEnabled(queued > 0 and not output_problems)
         self._reference_button.setEnabled(
             any(
                 needs_ffmpeg(job.reference_path) and first_capable(job) is not None
@@ -561,13 +658,32 @@ class BatchMatchDialog(QDialog):
         )
         self._update_row_actions()
 
+    def _update_output_notes(self, problems: dict[int, Path]) -> None:
+        self.table.blockSignals(True)
+        for index, row in enumerate(self._rows):
+            problem = problems.get(index)
+            if row.existing_output != problem:
+                row.existing_output = problem
+                note = self.table.item(index, COLUMN_NOTES)
+                if note is not None:
+                    text, tooltip = self._row_notes(row)
+                    note.setText(text)
+                    note.setToolTip(tooltip)
+        self.table.blockSignals(False)
+
     # -- result ----------------------------------------------------------
+
+    @Slot()
+    def _accept_review(self) -> None:
+        self._update_summary()
+        if self._ok_button.isEnabled():
+            self.accept()
 
     def jobs(self) -> list[SyncJob]:
         """The pairings to queue, leaving out any that no engine can run."""
-        return [job for job in self._candidates() if first_capable(job) is not None]
+        return [job for _, job in self._candidates() if first_capable(job) is not None]
 
-    def _candidates(self) -> list[SyncJob]:
+    def _candidates(self) -> list[tuple[int, SyncJob]]:
         # Fast mode is a per-batch decision, so it is applied here rather than
         # written back into the saved settings.
         fast = self.fast_mode.isEnabled() and self.fast_mode.isChecked()
@@ -576,8 +692,8 @@ class BatchMatchDialog(QDialog):
         if fast:
             options.ffsubsync.multi_segment_sync = True
         keys: dict[Path, str] = {}
-        jobs: list[SyncJob] = []
-        for row in self._rows:
+        jobs: list[tuple[int, SyncJob]] = []
+        for index, row in enumerate(self._rows):
             if not row.include or row.subtitle is None:
                 continue
             key = keys.setdefault(row.video, group_key_for(row.video))
@@ -592,5 +708,5 @@ class BatchMatchDialog(QDialog):
             job.reference_track, _ = self._references.get(
                 (row.video, row.subtitle), (None, "")
             )
-            jobs.append(job)
+            jobs.append((index, job))
         return jobs

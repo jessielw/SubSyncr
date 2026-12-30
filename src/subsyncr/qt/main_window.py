@@ -32,12 +32,15 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
+    QHBoxLayout,
     QLabel,
     QMainWindow,
     QMenu,
     QMessageBox,
     QPlainTextEdit,
     QToolBar,
+    QToolButton,
+    QVBoxLayout,
     QWidget,
 )
 
@@ -73,6 +76,7 @@ from subsyncr.qt.sizing import (
     ICON_SIZE,
     SIZE_MAIN_MINIMUM,
     SIZE_MAIN_WINDOW,
+    SPACING,
 )
 from subsyncr.qt.splitter import GripSplitter
 from subsyncr.qt.theme import ThemeManager, apply_theme
@@ -127,7 +131,14 @@ class MainWindow(QMainWindow):
 
         self.splitter = GripSplitter(Qt.Orientation.Vertical, self)
         self.splitter.setObjectName("mainSplitter")
-        self.splitter.addWidget(self.table)
+        queue_panel = QWidget(self.splitter)
+        queue_layout = QVBoxLayout(queue_panel)
+        queue_layout.setContentsMargins(0, 0, 0, 0)
+        queue_layout.setSpacing(0)
+        queue_layout.addWidget(self.table, 1)
+        self.result_actions = QWidget(queue_panel)
+        queue_layout.addWidget(self.result_actions)
+        self.splitter.addWidget(queue_panel)
         self.splitter.addWidget(self.log)
         self.splitter.setStretchFactor(0, 4)
         self.splitter.setStretchFactor(1, 1)
@@ -152,6 +163,7 @@ class MainWindow(QMainWindow):
         ) = None
 
         self._build_toolbar()
+        self._build_result_actions()
         self._build_menus()
         self._connect_bridge()
         self._restore_window_state()
@@ -160,6 +172,16 @@ class MainWindow(QMainWindow):
         self._update_actions()
 
     # -- construction ----------------------------------------------------
+
+    def _build_result_actions(self) -> None:
+        layout = QHBoxLayout(self.result_actions)
+        layout.setContentsMargins(SPACING, 0, SPACING, 0)
+        for action in (self.preview_timing_action, self.open_folder_action):
+            button = QToolButton(self.result_actions)
+            button.setDefaultAction(action)
+            button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+            layout.addWidget(button)
+        layout.addStretch(1)
 
     def _action(
         self,
@@ -1012,6 +1034,7 @@ class MainWindow(QMainWindow):
         completed = len(selected) == 1 and selected[0].status is JobStatus.SUCCEEDED
         self.open_subtitle_action.setEnabled(completed)
         self.preview_timing_action.setEnabled(completed)
+        self.result_actions.setVisible(completed)
 
     def _update_status(self) -> None:
         counts = self.queue.counts()
