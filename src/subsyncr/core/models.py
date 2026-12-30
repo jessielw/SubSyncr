@@ -721,6 +721,8 @@ class SyncJob:
     created_at: float = field(default_factory=time.time)
     # None until the queue has probed the reference; see core.reference.
     reference_track: ReferenceTrack | None = None
+    # Runtime only. A fallback can be active before it has returned a result.
+    active_engine: EngineId | None = None
 
     @property
     def effective_output(self) -> Path:

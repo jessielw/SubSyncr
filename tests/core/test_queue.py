@@ -127,7 +127,9 @@ def test_jobs_added_during_a_run_wait_for_next_start(
     assert idle.wait(5)
     assert first.status is JobStatus.SUCCEEDED
     assert held.status is JobStatus.QUEUED
-    assert queue.counts().ready == 1
+    counts = queue.counts()
+    assert counts.ready == counts.waiting_for_start == 1
+    assert counts.scheduled == 0
     _drain(queue)
     assert held.status is JobStatus.SUCCEEDED
     queue.shutdown()

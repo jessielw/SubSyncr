@@ -11,8 +11,8 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 import threading
 
-from PySide6.QtCore import QSettings, Qt
-from PySide6.QtGui import QIcon
+from PySide6.QtCore import QSettings, Qt, QUrl
+from PySide6.QtGui import QDesktopServices, QIcon
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -121,6 +121,30 @@ def test_finished_job_shows_offset_and_duration(
     assert model.data(model.index(0, COLUMN_PROGRESS)) == "3.2s"
 
 
+def test_open_synced_subtitle_uses_the_saved_path(
+    window: MainWindow,
+    make_job: Callable[..., SyncJob],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    job = make_job("Show.S01E01")
+    window.queue.add([job])
+    window.table.selectRow(0)
+    assert not window.open_subtitle_action.isEnabled()
+
+    job.status = JobStatus.SUCCEEDED
+    job.effective_output.touch()
+    opened: list[Path] = []
+
+    def open_url(url: QUrl) -> bool:
+        opened.append(Path(url.toLocalFile()))
+        return True
+
+    monkeypatch.setattr(QDesktopServices, "openUrl", open_url)
+    window._update_actions()
+    window.open_subtitle_action.trigger()
+    assert opened == [job.effective_output]
+
+
 def test_low_quality_result_is_not_shown_as_success(
     window: MainWindow, make_job: Callable[..., SyncJob]
 ) -> None:
@@ -145,6 +169,27 @@ def test_actions_track_selection_and_state(
     assert window.remove_action.isEnabled() is False
     window.table.selectRow(0)
     assert window.remove_action.isEnabled() is True
+
+
+def test_queue_can_stop_while_waiting_for_reference_tracks(
+    window: MainWindow,
+    make_job: Callable[..., SyncJob],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(window.queue, "_resolve_in_background", lambda: None)
+    monkeypatch.setattr(window.queue, "_ensure_workers", lambda: None)
+    window._queue_jobs([make_job("Show.S01E01")], "Queued")
+
+    window.start_action.trigger()
+    assert "Reading reference tracks" in window.queue_label.text()
+    assert not window.statusBar().currentMessage()
+    assert not window.start_action.isEnabled()
+    assert window.stop_action.isEnabled()
+
+    window.stop_action.trigger()
+    assert "Click Start queue" in window.queue_label.text()
+    assert window.start_action.isEnabled()
+    assert not window.stop_action.isEnabled()
 
 
 def test_bridge_delivers_worker_thread_events_to_the_gui(
@@ -437,7 +482,8 @@ def test_status_bar_reports_group_count_on_add(
 ) -> None:
     monkeypatch.setattr(window.queue, "start", lambda: None)
     window._queue_jobs([make_job("A"), make_job("B")], "Queued")
-    assert "2 jobs across 2 videos" in window.statusBar().currentMessage()
+    assert "2 jobs across 2 references" in window.statusBar().currentMessage()
+    assert "Click Start queue" in window.queue_label.text()
 
 
 def test_no_estimate_before_enough_samples(window: MainWindow) -> None:

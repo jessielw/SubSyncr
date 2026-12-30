@@ -225,7 +225,7 @@ class MainWindow(QMainWindow):
         self.start_action = self._action(
             "Start queue",
             Icon.START,
-            self.queue.start,
+            self._start_queue,
             tip="Start working through the queued jobs",
             shortcut="Ctrl+Return",
         )
@@ -292,10 +292,16 @@ class MainWindow(QMainWindow):
             shortcut=QKeySequence.StandardKey.Quit,
         )
         self.open_folder_action = self._action(
-            "Open containing folder",
+            "Open output folder",
             Icon.OPEN_FOLDER,
             self._open_containing_folder,
             tip="Show the selected job's output folder in the file manager",
+        )
+        self.open_subtitle_action = self._action(
+            "Open synced subtitle",
+            Icon.OPEN_FOLDER,
+            self._open_synced_subtitle,
+            tip="Open the selected job's synced subtitle in your default app",
         )
 
         for group in (
@@ -322,6 +328,9 @@ class MainWindow(QMainWindow):
                     self.retry_action,
                     self.remove_action,
                     self.clear_action,
+                    None,
+                    self.open_subtitle_action,
+                    self.open_folder_action,
                 ),
             ),
             ("&Tools", (self.history_action, self.settings_action)),
@@ -355,6 +364,7 @@ class MainWindow(QMainWindow):
             self.retry_action,
             self.remove_action,
             None,
+            self.open_subtitle_action,
             self.open_folder_action,
         ):
             if action is None:
@@ -587,6 +597,17 @@ class MainWindow(QMainWindow):
         QDesktopServices.openUrl(
             QUrl.fromLocalFile(str(jobs[0].effective_output.parent))
         )
+
+    @Slot()
+    def _open_synced_subtitle(self) -> None:
+        jobs = self.model.jobs_for_rows(self.table.selected_rows())
+        if len(jobs) != 1 or jobs[0].status is not JobStatus.SUCCEEDED:
+            return
+        output = jobs[0].effective_output
+        if not run_off_thread(output.is_file):
+            self.statusBar().showMessage(f"Synced subtitle is missing: {output}", 6000)
+        elif not QDesktopServices.openUrl(QUrl.fromLocalFile(str(output))):
+            self.statusBar().showMessage("Could not open the synced subtitle", 6000)
 
     @Slot()
     def _copy_diagnostics(self) -> None:
@@ -829,10 +850,19 @@ class MainWindow(QMainWindow):
         added = self.queue.add(jobs, wait_for_start=True)
         if not added:
             return
-        groups = self.queue.pending_groups()
-        detail = f"{verb} {added} jobs across {groups} videos"
-        detail += " · Review tracks, then click Start queue"
+        references = {job.reference_path for job in jobs}
+        job_label = "job" if added == 1 else "jobs"
+        reference_label = "reference" if len(references) == 1 else "references"
+        detail = (
+            f"{verb} {added} {job_label} across {len(references)} {reference_label}"
+        )
+        detail += " · Click Start queue when ready"
         self.statusBar().showMessage(detail, 6000)
+
+    @Slot()
+    def _start_queue(self) -> None:
+        self.statusBar().clearMessage()
+        self.queue.start()
 
     def _selected_ids(self) -> list[str]:
         return [job.id for job in self.model.jobs_for_rows(self.table.selected_rows())]
@@ -951,26 +981,45 @@ class MainWindow(QMainWindow):
     # -- status ----------------------------------------------------------
 
     def _update_actions(self) -> None:
-        running = self.queue.is_running
         counts = self.queue.counts()
         selected = self.model.jobs_for_rows(self.table.selected_rows())
-        self.start_action.setEnabled(counts.ready > 0)
-        self.stop_action.setEnabled(running)
-        self.cancel_action.setEnabled(running)
+        self.start_action.setEnabled(counts.waiting_for_start > 0)
+        self.stop_action.setEnabled(
+            counts.draining and bool(counts.running or counts.scheduled)
+        )
+        self.cancel_action.setEnabled(counts.running > 0)
         self.remove_action.setEnabled(bool(selected))
         self.retry_action.setEnabled(any(job.status.is_retryable for job in selected))
         self.clear_action.setEnabled(
             any(job.status.is_terminal for job in self.queue.snapshot())
         )
         self.open_folder_action.setEnabled(bool(selected))
+        self.open_subtitle_action.setEnabled(
+            len(selected) == 1 and selected[0].status is JobStatus.SUCCEEDED
+        )
 
     def _update_status(self) -> None:
         counts = self.queue.counts()
+        waiting = counts.waiting_for_start
+        ready = counts.scheduled if counts.draining else counts.ready
         parts = [
-            f"{counts.ready} ready",
+            f"{ready} ready",
             f"{counts.running} running",
             f"{counts.succeeded} done",
         ]
+        if not counts.draining and counts.running:
+            parts.insert(0, "Stopping after current jobs")
+        elif (
+            counts.scheduled
+            and counts.scheduled == counts.probing
+            and not counts.running
+        ):
+            parts.insert(0, "Reading reference tracks")
+        if waiting:
+            if counts.draining or counts.running:
+                parts.insert(0, f"{waiting} waiting for Start queue")
+            else:
+                parts[0] += " · Click Start queue"
         if counts.failed:
             parts.append(f"{counts.failed} failed")
         if counts.skipped:
@@ -986,7 +1035,7 @@ class MainWindow(QMainWindow):
         if self._batch_started is None:
             return ""
         completed = counts.finished - self._batch_baseline
-        outstanding = counts.ready + counts.running
+        outstanding = counts.scheduled + counts.running
         if completed < _MIN_SAMPLES_FOR_ETA or not outstanding:
             return ""
         elapsed = time.monotonic() - self._batch_started

@@ -74,6 +74,13 @@ class QueueCounts:
     cancelled: int = 0
     skipped: int = 0
     ready: int = 0
+    scheduled: int = 0
+    probing: int = 0
+    draining: bool = False
+
+    @property
+    def waiting_for_start(self) -> int:
+        return self.ready - self.scheduled
 
     @property
     def total(self) -> int:
@@ -265,12 +272,17 @@ class SyncQueue:
     def counts(self) -> QueueCounts:
         counts = QueueCounts()
         with self._lock:
+            counts.draining = self._draining
             for job in self._jobs:
                 match job.status:
                     case JobStatus.QUEUED:
                         counts.queued += 1
                         if job.enabled:
                             counts.ready += 1
+                            if self._draining and job.id not in self._awaiting_start:
+                                counts.scheduled += 1
+                                if self._needs_resolving(job):
+                                    counts.probing += 1
                     case JobStatus.RUNNING:
                         counts.running += 1
                     case JobStatus.SUCCEEDED:
@@ -458,6 +470,7 @@ class SyncQueue:
             self._awaiting_start.clear()
             self._draining = True
         self._ensure_workers()
+        self._notify_queue_changed()
 
     def stop(self) -> None:
         """Stop after the current groups; do not start anything new."""
@@ -465,6 +478,7 @@ class SyncQueue:
             self._draining = False
         if not self.is_running:
             self._emit_running(False)
+        self._notify_queue_changed()
 
     def cancel(self, job_id: str) -> bool:
         """Kill the worker running this job.
@@ -696,6 +710,7 @@ class SyncQueue:
                     ),
                 )
                 job.result = result
+                job.active_engine = None
                 job.status = result.status
                 job.progress = 1.0 if result.success else None
                 job.stage = _STAGE_BY_STATUS.get(result.status, "Finished")
@@ -786,7 +801,7 @@ class SyncQueue:
                 continue
             if position:
                 self._announce_fallback(capable, previous, engine, ran=previous_ran)
-            produced = self._attempt(capable, engine, runnable)
+            produced = self._attempt(capable, engine)
             results.update(produced)
             attempted = {job.id for job in capable}
             pending = [
@@ -813,9 +828,17 @@ class SyncQueue:
             self._emit_log(job.id, "INFO", message, jobs)
 
     def _attempt(
-        self, runnable: list[SyncJob], engine: EngineId, group: list[SyncJob]
+        self, runnable: list[SyncJob], engine: EngineId
     ) -> dict[str, SyncResult]:
         """One pass over these jobs with one engine."""
+        with self._lock:
+            for job in runnable:
+                job.active_engine = engine
+                job.stage = "Starting engine"
+                job.progress = None
+        for job in runnable:
+            self._emit_job_changed(job)
+
         first = runnable[0]
         reference_override = None
         serialize = False
@@ -885,10 +908,10 @@ class SyncQueue:
         try:
             produced = process.run(
                 on_progress=lambda job_id, fraction, stage: self._emit_progress(
-                    job_id, fraction, stage, group
+                    job_id, fraction, stage, runnable
                 ),
                 on_log=lambda job_id, level, message: self._emit_log(
-                    job_id, level, message, group
+                    job_id, level, message, runnable
                 ),
             )
         finally:

@@ -101,11 +101,13 @@ def test_progress_and_logs_reach_the_parent(
 ) -> None:
     reference, subtitle = make_pair(3.0)
     logs: list[tuple[str, str]] = []
+    stages: list[str] = []
     job = _job(reference, subtitle)
     SyncProcess(build_spec([job])).run(
-        on_log=lambda job_id, level, message: logs.append((level, message))
+        on_log=lambda job_id, level, message: logs.append((level, message)),
+        on_progress=lambda job_id, fraction, stage: stages.append(stage),
     )
-    assert logs
+    assert stages == ["Reading subtitle timings", "Aligning", "Saving synced subtitle"]
     assert any("score" in message for _, message in logs)
 
 

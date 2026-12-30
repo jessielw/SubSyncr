@@ -184,6 +184,12 @@ def run_each(
                 )
                 if outcome.status == "succeeded" and not cancel.cancelled:
                     if plan.output.is_file():
+                        channel.emit(
+                            "progress",
+                            job_id=job_id,
+                            fraction=None,
+                            stage="Saving synced subtitle",
+                        )
                         subtitles.finish(
                             plan,
                             output_encoding=str(files.get("output_encoding", "utf-8")),

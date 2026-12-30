@@ -208,6 +208,7 @@ def use_embedded_reference(
         return None  # Already a subtitle or a cached speech array.
 
     if resolved is None:
+        channel.emit("progress", job_id=None, fraction=None, stage="Reading tracks")
         settings = SyncOptions.from_dict(options)
         engine = EngineId(str(spec.get("engine", EngineId.FFSUBSYNC.value)))
         tracks = embedded.read_tracks(video, settings.environment.ffmpeg_path)
@@ -241,6 +242,9 @@ def _extract_resolved(
         codec="",
         language=resolved.language,
         title=resolved.title,
+    )
+    channel.emit(
+        "progress", job_id=None, fraction=None, stage="Extracting subtitle track"
     )
     try:
         extracted = embedded.extract_to(
@@ -316,6 +320,7 @@ def use_pgs_reference(spec: dict[str, Any], channel: EventChannel) -> None:
     language = str(items[0].get("language", "")) if items else ""
     settings = SyncOptions.from_dict(options)
     settings.extract_embedded = False
+    channel.emit("progress", job_id=None, fraction=None, stage="Reading tracks")
     track = reference.choose(
         embedded.probe_tracks(
             Path(str(spec["reference"])), str(environment.get("ffmpeg_path", ""))

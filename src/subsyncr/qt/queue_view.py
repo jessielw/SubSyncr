@@ -115,7 +115,9 @@ def _track_tooltip(job: SyncJob, resolving: bool) -> str:
 
 
 def _engine_for(job: SyncJob) -> EngineId:
-    """The engine that produced the result, else the one the job will start with."""
+    """The engine running, the one that finished, or the first planned engine."""
+    if job.active_engine is not None:
+        return job.active_engine
     if job.result is not None and job.result.engine is not None:
         return job.result.engine
     if job.reference_track is not None and job.reference_track.chosen:
@@ -319,11 +321,16 @@ class JobTableModel(QAbstractTableModel):
                 return str(job.reference_path)
             case _ if column == COLUMN_SUBTITLE:
                 return str(job.subtitle_path)
+            case _ if column == COLUMN_PROGRESS:
+                return JobTableModel._display(job, column)
             case _ if column == COLUMN_ENGINE:
                 ran = _engine_for(job)
                 if ran is not job.options.engine:
                     configured = engines.get(job.options.engine).label
-                    return f"fell back from {configured}"
+                    if job.status is JobStatus.QUEUED:
+                        label = engines.get(ran).label
+                        return f"{configured} cannot sync this pair. Using {label}."
+                    return f"Fallback from {configured}"
                 return ""
             case _ if column == COLUMN_RESULT:
                 parts: list[str] = []
@@ -338,7 +345,11 @@ class JobTableModel(QAbstractTableModel):
                         parts.append("reused cached speech")
                     if job.result.duration_seconds:
                         parts.append(f"took {job.result.duration_seconds:.1f}s")
-                parts.append(f"output: {job.effective_output}")
+                if job.status is JobStatus.SUCCEEDED:
+                    parts.append(f"Saved to {job.effective_output}")
+                    parts.append("Use Open synced subtitle from the Queue menu.")
+                elif job.status in (JobStatus.QUEUED, JobStatus.RUNNING):
+                    parts.append(f"Planned output · {job.effective_output}")
                 if _another_track_might_help(job):
                     parts.append("Right-click → Sync against to try another track.")
                 return "\n".join(parts)
@@ -398,7 +409,7 @@ def _result_text(job: SyncJob) -> str:
             pieces.append("shared")
         elif result.used_speech_cache:
             pieces.append("cached")
-        return ", ".join(pieces) if pieces else "Complete"
+        return f"Saved · {', '.join(pieces)}" if pieces else "Saved"
     if job.status is JobStatus.SKIPPED_LOW_QUALITY:
         reasons = "; ".join(result.quality_reasons) or result.error
         return f"Left unmodified ({reasons})" if reasons else "Left unmodified"

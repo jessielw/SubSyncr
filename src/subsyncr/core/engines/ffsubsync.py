@@ -32,7 +32,7 @@ from subsyncr.core.models import (
     ReferenceTrack,
 )
 from subsyncr.core.output import OutputTransaction
-from subsyncr.core.scanner import needs_ffmpeg
+from subsyncr.core.scanner import SPEECH_EXTENSIONS, needs_ffmpeg
 from subsyncr.core.worker import CancelToken, EventChannel
 
 # Log lines that carry results ffsubsync never returns to its caller.
@@ -244,6 +244,17 @@ def run_group(spec: dict[str, Any], channel: EventChannel, cancel: CancelToken) 
 
         against = aligned_against(spec)
         last_fraction = -1.0
+        reference_path = Path(args.reference)
+        if getattr(args, "pgs_ref_stream", None) is not None:
+            stage = "Reading PGS timings"
+        elif reference_path.suffix.lower() in SPEECH_EXTENSIONS:
+            stage = "Loading saved timings"
+        elif not needs_ffmpeg(reference_path):
+            stage = "Reading subtitle timings"
+        elif getattr(args, "multi_segment_sync", False):
+            stage = "Sampling audio"
+        else:
+            stage = "Analyzing audio"
 
         def on_progress(info: Any) -> None:
             nonlocal last_fraction
@@ -253,19 +264,11 @@ def run_group(spec: dict[str, Any], channel: EventChannel, cancel: CancelToken) 
                 return  # Don't flood the pipe with sub-percent updates.
             if fraction is not None:
                 last_fraction = fraction
-            channel.emit(
-                "progress", job_id=None, fraction=fraction, stage="Extracting speech"
-            )
+            channel.emit("progress", job_id=None, fraction=fraction, stage=stage)
 
         # The expensive step, paid once for the whole group.
         extraction_started = time.monotonic()
-        if getattr(args, "pgs_ref_stream", None) is not None:
-            # PGS timings come from one ffprobe pass over the whole container,
-            # which reports no progress. Without this the job reads "Starting"
-            # for as long as that takes, and on a large remux that is minutes.
-            channel.emit(
-                "progress", job_id=None, fraction=None, stage="Reading PGS timings"
-            )
+        channel.emit("progress", job_id=None, fraction=None, stage=stage)
         reference_pipe = make_reference_pipe(args, progress_handler=on_progress)
         reference_pipe.fit(args.reference)
         if cancel.cancelled:
@@ -335,6 +338,12 @@ def run_group(spec: dict[str, Any], channel: EventChannel, cancel: CancelToken) 
                     if cancel.cancelled:
                         status, error = "cancelled", "Cancelled"
                     elif status == "succeeded":
+                        channel.emit(
+                            "progress",
+                            job_id=str(item["id"]),
+                            fraction=None,
+                            stage="Saving synced subtitle",
+                        )
                         transaction.commit()
                 channel.emit(
                     "result",

@@ -12,10 +12,14 @@
 - Rerun completed jobs with another track from the queue or History. Reruns write a
   separate `.resync` file. You can also start a new job using a completed subtitle
   as its reference.
+- Open a completed subtitle or its output folder directly from the Queue menu.
 
 ### Changed
 
 - New jobs wait for **Start queue**, even while another batch is running.
+- The queue identifies jobs waiting for Start and estimates time for scheduled
+  work. The progress column names each sync stage, and the engine column shows
+  the active engine when a job falls back.
 - Automatic references prefer full embedded subtitles in the input language by
   default. Matching recognizes bracketed tags such as `[eng]` and prefers the
   matching accessibility variant when both regular and SDH tracks are available.
