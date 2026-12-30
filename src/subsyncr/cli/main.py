@@ -280,6 +280,8 @@ def command_batch(args: argparse.Namespace) -> int:
     for match in plan.matches:
         if match.subtitle is None:
             _echo(f"[skip] {match.video.name}: no subtitle matched")
+        elif not match.matched:
+            _echo(f"[skip] {match.video.name}: {match.reasons[0]}")
         elif match.confidence < args.auto_match:
             _echo(
                 f"[skip] {match.video.name} -> {match.subtitle.name}: "

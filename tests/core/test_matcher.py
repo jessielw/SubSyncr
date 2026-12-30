@@ -11,7 +11,8 @@ from subsyncr.core.matcher import (
     normalize_name,
     propose_matches,
 )
-from subsyncr.core.models import MatchMethod
+from subsyncr.core.models import MatchMethod, SyncOptions
+from subsyncr.core.planner import jobs_from_matches
 from subsyncr.core.scanner import scan_media, scan_subtitles
 
 # The media_tree fixture also takes a keyword-only `subfolder`.
@@ -143,6 +144,26 @@ def test_threshold_rejects_weak_pairings(media_tree: Tree) -> None:
     folder = media_tree(["Completely Different Film.mkv", "Unrelated Show Name.srt"])
     plan = propose_matches(scan_media(folder), scan_subtitles(folder), threshold=99.0)
     assert not plan.matched
+
+
+def test_conflicting_episodes_are_review_only() -> None:
+    video = Path("Long Show_Name_S03E06.Cog.mkv")
+    wrong = Path("Long Show_Name_S03E07.Cog [eng].srt")
+    plan = propose_matches([video], [wrong])
+    (conflict,) = plan.matches
+    assert conflict.subtitle == wrong
+    assert conflict.method is MatchMethod.CONFLICT
+    assert all(key in conflict.reasons[0] for key in ("s3e6", "s3e7"))
+    assert not jobs_from_matches(plan.matches, SyncOptions())
+
+
+def test_conflicting_episode_cannot_outscore_a_compatible_fuzzy_match() -> None:
+    video = Path("The Long Show S03E06 Cog.mkv")
+    wrong = Path("The Long Show S03E07 Cog [eng].srt")
+    compatible = Path("Long Show Cog [eng].srt")
+    (match,) = propose_matches([video], [wrong, compatible], threshold=60).matches
+    assert match.subtitle == compatible
+    assert match.method is MatchMethod.FUZZY
 
 
 def test_groups_collapse_language_variants(media_tree: Tree) -> None:

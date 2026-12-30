@@ -57,7 +57,11 @@ def jobs_from_matches(
     jobs: list[SyncJob] = []
     keys: dict[Path, str] = {}
     for match in matches:
-        if match.subtitle is None or match.confidence < min_confidence:
+        if (
+            not match.matched
+            or match.subtitle is None
+            or match.confidence < min_confidence
+        ):
             continue
         key = keys.setdefault(match.video, group_key_for(match.video))
         jobs.append(

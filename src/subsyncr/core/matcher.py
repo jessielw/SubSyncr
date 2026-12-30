@@ -28,8 +28,10 @@ DEFAULT_THRESHOLD = 75.0
 _AMBIGUITY_MARGIN = 5.0
 
 _IDENTIFIER_PATTERNS = (
-    re.compile(r"(?i)(?<!\w)s(?P<season>\d{1,3})[ ._-]*e(?P<episode>\d{1,4})(?!\d)"),
-    re.compile(r"(?i)(?<!\d)(?P<season>\d{1,3})x(?P<episode>\d{1,4})(?!\d)"),
+    re.compile(
+        r"(?i)(?<![^\W_])s(?P<season>\d{1,3})[ ._-]*e(?P<episode>\d{1,4})(?!\d)"
+    ),
+    re.compile(r"(?i)(?<![^\W_])(?P<season>\d{1,3})x(?P<episode>\d{1,4})(?!\d)"),
     re.compile(
         r"(?i)\bseason[ ._-]*(?P<season>\d{1,3})"
         r"[ ._-]*episode[ ._-]*(?P<episode>\d{1,4})\b"
@@ -69,6 +71,10 @@ def normalize_name(text: str) -> str:
     normalized = re.sub(r"[\[\](){}]", " ", normalized)
     normalized = re.sub(r"[^\w]+", " ", normalized, flags=re.UNICODE)
     return " ".join(normalized.split())
+
+
+def _identifier_conflict(video: str | None, subtitle: str | None) -> bool:
+    return bool(video and subtitle and video[0] == subtitle[0] and video != subtitle)
 
 
 @dataclass(slots=True)
@@ -163,6 +169,7 @@ def propose_matches(
     """Propose a video/subtitle pairing for every video supplied."""
     ordered_videos = sorted(set(videos), key=lambda path: str(path).casefold())
     groups = build_subtitle_groups(subtitles)
+    identifiers = {path: extract_identifier(path.stem) for path in ordered_videos}
 
     claimed_videos: set[Path] = set()
     claimed_groups: set[str] = set()
@@ -181,12 +188,14 @@ def propose_matches(
         for key in sorted(video_map.keys() & group_map.keys()):
             video = video_map[key]
             group = group_map[key]
+            if _identifier_conflict(identifiers[video], group.identifier):
+                continue
             claimed_videos.add(video)
             claimed_groups.add(group.key)
             results[video] = _results_for(video, group, method, 100.0, (reason(key),))
 
     lock(
-        lambda path: extract_identifier(path.stem),
+        identifiers.get,
         lambda group: group.identifier,
         MatchMethod.IDENTIFIER,
         lambda key: f"episode identifier {key} is unique on both sides",
@@ -202,14 +211,20 @@ def propose_matches(
     free_videos = [path for path in ordered_videos if path not in claimed_videos]
     free_groups = [group for group in groups if group.key not in claimed_groups]
     scores: dict[tuple[Path, str], float] = {}
+    conflicts: defaultdict[Path, list[tuple[float, str]]] = defaultdict(list)
     for video in free_videos:
         left = normalize_name(video.stem)
         for group in free_groups:
-            scores[(video, group.key)] = max(
+            score = max(
                 fuzz.WRatio(left, group.key),
                 fuzz.token_sort_ratio(left, group.key),
                 fuzz.token_set_ratio(left, group.key),
             )
+            if _identifier_conflict(identifiers[video], group.identifier):
+                if score >= threshold:
+                    conflicts[video].append((score, group.key))
+            else:
+                scores[video, group.key] = score
 
     per_video: defaultdict[Path, list[float]] = defaultdict(list)
     for (video, _), score in scores.items():
@@ -237,6 +252,25 @@ def propose_matches(
 
     matches: list[MatchResult] = []
     for video in ordered_videos:
+        if video not in results:
+            candidates = [
+                (score, key)
+                for score, key in conflicts[video]
+                if key not in claimed_groups
+            ]
+            if candidates:
+                score, key = max(candidates, key=lambda candidate: candidate[0])
+                group = by_key[key]
+                results[video] = _results_for(
+                    video,
+                    group,
+                    MatchMethod.CONFLICT,
+                    score,
+                    (
+                        f"Episode or date conflict: video {identifiers[video]}, "
+                        f"subtitle {group.identifier}. Verify before including.",
+                    ),
+                )
         matches.extend(
             results.get(
                 video,

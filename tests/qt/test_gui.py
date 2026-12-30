@@ -1009,3 +1009,23 @@ def test_sync_against_reads_unknown_tracks_off_the_gui_thread(
     assert any(label.startswith("s:1") for label in labels)
     assert "Reading tracks..." not in labels
     assert probed_on and threading.main_thread() not in probed_on
+
+
+def test_queue_all_skips_episode_conflicts(
+    window: MainWindow, tmp_path: Path, qtbot
+) -> None:
+    dialog = window._build_match_dialog()
+    qtbot.addWidget(dialog)
+    dialog.load_files(
+        [tmp_path / "The Long Show S01E01.mkv"],
+        [tmp_path / "The Long Show S01E02 [eng].srt"],
+    )
+    assert dialog.table.rowCount() == 1
+    assert "1 episode or date conflicts" in dialog.summary.text()
+    assert not dialog.jobs()
+    dialog._set_include_all(True)
+    assert not dialog.jobs()
+    item = dialog.table.item(0, 0)
+    assert item is not None
+    item.setCheckState(Qt.CheckState.Checked)
+    assert len(dialog.jobs()) == 1

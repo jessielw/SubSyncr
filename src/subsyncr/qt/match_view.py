@@ -82,7 +82,9 @@ class _Row:
 
     @property
     def ambiguous(self) -> bool:
-        return any("runner-up" in reason for reason in self.reasons)
+        return self.method is MatchMethod.CONFLICT or any(
+            "runner-up" in reason for reason in self.reasons
+        )
 
 
 class BatchMatchDialog(QDialog):
@@ -319,7 +321,7 @@ class BatchMatchDialog(QDialog):
                 method=match.method,
                 confidence=match.confidence,
                 reasons=match.reasons,
-                include=match.subtitle is not None,
+                include=match.matched,
             )
             for match in plan.matches
         ]
@@ -446,7 +448,11 @@ class BatchMatchDialog(QDialog):
     def _set_include_all(self, include: bool) -> None:
         self.table.blockSignals(True)
         for index, row in enumerate(self._rows):
-            row.include = include and row.subtitle is not None
+            row.include = (
+                include
+                and row.subtitle is not None
+                and (row.include or row.method is not MatchMethod.CONFLICT)
+            )
             check = self.table.item(index, COLUMN_INCLUDE)
             if check is not None:
                 check.setCheckState(
@@ -463,7 +469,11 @@ class BatchMatchDialog(QDialog):
         stranded = sum(1 for job in rerouted if first_capable(job) is None)
         unmatched = sum(1 for row in self._rows if row.subtitle is None)
         ambiguous = sum(
-            1 for row in self._rows if row.subtitle is not None and row.ambiguous
+            1
+            for row in self._rows
+            if row.subtitle is not None
+            and row.ambiguous
+            and row.method is not MatchMethod.CONFLICT
         )
         parts = [f"{queued} of {len(self._rows)} pairings will be queued"]
         if unmatched:
@@ -513,3 +523,6 @@ class BatchMatchDialog(QDialog):
                 )
             )
         return jobs
+        conflicts = sum(row.method is MatchMethod.CONFLICT for row in self._rows)
+        if conflicts:
+            parts.append(f"{conflicts} episode or date conflicts")

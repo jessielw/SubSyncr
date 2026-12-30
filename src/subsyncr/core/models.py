@@ -88,6 +88,7 @@ class MatchMethod(StrEnum):
     IDENTIFIER = "identifier"
     EXACT = "exact"
     FUZZY = "fuzzy"
+    CONFLICT = "conflict"
     MANUAL = "manual"
     UNMATCHED = "unmatched"
 
@@ -611,7 +612,7 @@ class MatchResult:
 
     @property
     def matched(self) -> bool:
-        return self.subtitle is not None
+        return self.subtitle is not None and self.method is not MatchMethod.CONFLICT
 
 
 class ReferenceKind(StrEnum):
