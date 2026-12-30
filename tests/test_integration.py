@@ -83,6 +83,8 @@ def _job(reference: Path, subtitle: Path, **options: object) -> SyncJob:
 def test_real_sync_recovers_the_offset(
     make_pair: Callable[[float], tuple[Path, Path]],
 ) -> None:
+    from subsyncr.core.timing_preview import compare_job_timings
+
     reference, subtitle = make_pair(6.5)
     job = _job(reference, subtitle)
     validate(job)
@@ -94,6 +96,10 @@ def test_real_sync_recovers_the_offset(
     assert job.output_path.is_file()
     # The score is not in ffsubsync's return value; it is scraped from its logs.
     assert result.score is not None
+    preview = compare_job_timings(job)
+    assert len(preview.samples) == 3
+    for sample in preview.samples:
+        assert sample.shift_ms == pytest.approx(-6500, abs=250)
 
 
 def test_progress_and_logs_reach_the_parent(

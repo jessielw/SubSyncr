@@ -13,6 +13,9 @@
   separate `.resync` file. You can also start a new job using a completed subtitle
   as its reference.
 - Open a completed subtitle or its output folder directly from the Queue menu.
+- **Preview timing** from the queue or History compares original and synced cue
+  times near the beginning, middle, and end of a completed text subtitle.
+  In-place results use the saved original backup when available.
 
 ### Changed
 

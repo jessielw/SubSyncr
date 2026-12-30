@@ -54,6 +54,7 @@ from subsyncr.qt.queue_view import (
 )
 from subsyncr.qt.reference_view import ReferenceDialog
 from subsyncr.qt.settings_view import SettingsDialog
+from subsyncr.qt.timing_preview import TimingPreviewDialog
 
 
 @pytest.fixture
@@ -143,6 +144,47 @@ def test_open_synced_subtitle_uses_the_saved_path(
     window._update_actions()
     window.open_subtitle_action.trigger()
     assert opened == [job.effective_output]
+
+
+def test_preview_timing_opens_from_queue_and_history(
+    window: MainWindow,
+    make_job: Callable[..., SyncJob],
+    monkeypatch: pytest.MonkeyPatch,
+    qtbot,
+) -> None:
+    job = make_job()
+    job.subtitle_path.write_text(
+        "1\n00:00:02,000 --> 00:00:03,000\nA subtitle cue.\n", encoding="utf-8"
+    )
+    job.effective_output.write_text(
+        "1\n00:00:01,000 --> 00:00:02,000\nA subtitle cue.\n", encoding="utf-8"
+    )
+    window.queue.add([job])
+    window.table.selectRow(0)
+    assert not window.preview_timing_action.isEnabled()
+
+    job.status = JobStatus.SUCCEEDED
+    window.store.record(job, SyncResult(status=JobStatus.SUCCEEDED))
+    window._update_actions()
+    previews: list[str] = []
+
+    def preview(dialog: TimingPreviewDialog) -> int:
+        table = dialog.table
+        assert table.rowCount() == 1
+        before, after, shift = (table.item(0, column) for column in (1, 2, 3))
+        assert before is not None and after is not None and shift is not None
+        assert before.text() == "0:00:02.000 → 0:00:03.000"
+        assert after.text() == "0:00:01.000 → 0:00:02.000"
+        previews.append(shift.text())
+        return QDialog.DialogCode.Rejected
+
+    monkeypatch.setattr(TimingPreviewDialog, "exec", preview)
+    window.preview_timing_action.trigger()
+    history = HistoryDialog(window.store, window.config.history_limit, window)
+    qtbot.addWidget(history)
+    history.table.selectRow(0)
+    history._preview.click()
+    assert previews == ["-1.000 s", "-1.000 s"]
 
 
 def test_low_quality_result_is_not_shown_as_success(

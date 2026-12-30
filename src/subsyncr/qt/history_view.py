@@ -28,6 +28,7 @@ from subsyncr.qt.icons import Icon
 from subsyncr.qt.palette import status_color
 from subsyncr.qt.sizing import SIZE_HISTORY, SPACING
 from subsyncr.qt.theme import ThemeManager
+from subsyncr.qt.timing_preview import show_timing_preview
 from subsyncr.qt.widgets import enable_row_stripes
 
 _LABELS = {
@@ -86,6 +87,8 @@ class HistoryDialog(QDialog):
         self._use_subtitle.clicked.connect(
             lambda: self._accept_completed("use_subtitle")
         )
+        self._preview = QPushButton("Preview timing…", self)
+        self._preview.clicked.connect(self._preview_timing)
         self.table.itemSelectionChanged.connect(self._update_actions)
         if self._theme is not None:
             self._theme.register(clear, Icon.REMOVE)
@@ -93,6 +96,7 @@ class HistoryDialog(QDialog):
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, parent=self)
         buttons.rejected.connect(self.reject)
         buttons.addButton(requeue, QDialogButtonBox.ButtonRole.ActionRole)
+        buttons.addButton(self._preview, QDialogButtonBox.ButtonRole.ActionRole)
         buttons.addButton(self._rerun, QDialogButtonBox.ButtonRole.ActionRole)
         buttons.addButton(self._use_subtitle, QDialogButtonBox.ButtonRole.ActionRole)
 
@@ -188,6 +192,13 @@ class HistoryDialog(QDialog):
             successful and all(needs_ffmpeg(entry.reference_path) for entry in selected)
         )
         self._use_subtitle.setEnabled(successful and len(selected) == 1)
+        self._preview.setEnabled(successful and len(selected) == 1)
+
+    @Slot()
+    def _preview_timing(self) -> None:
+        selected = self._selected_entries()
+        if len(selected) == 1 and selected[0].status is JobStatus.SUCCEEDED:
+            show_timing_preview(selected[0].to_job(), self)
 
     def _accept_completed(self, action: str) -> None:
         self.action = action

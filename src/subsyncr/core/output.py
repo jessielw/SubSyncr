@@ -35,9 +35,13 @@ def same_path(left: Path, right: Path) -> bool:
         return False
 
 
+def backup_path_for(subtitle: Path) -> Path:
+    return subtitle.with_suffix(subtitle.suffix + ".bak")
+
+
 def backup_original(subtitle: Path) -> Path:
     """Publish a complete backup exclusively; never replace an earlier backup."""
-    target = subtitle.with_suffix(subtitle.suffix + ".bak")
+    target = backup_path_for(subtitle)
     if target.exists() or target.is_symlink():
         if target.is_symlink() or not target.is_file() or target.stat().st_size == 0:
             raise OSError(f"Backup is not a usable file: {target}")

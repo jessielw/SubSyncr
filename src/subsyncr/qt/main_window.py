@@ -76,6 +76,7 @@ from subsyncr.qt.sizing import (
 )
 from subsyncr.qt.splitter import GripSplitter
 from subsyncr.qt.theme import ThemeManager, apply_theme
+from subsyncr.qt.timing_preview import show_timing_preview
 from subsyncr.qt.widgets import FFmpegStatusLabel, run_off_thread
 
 _MAX_LOG_BLOCKS = 5000
@@ -303,6 +304,12 @@ class MainWindow(QMainWindow):
             self._open_synced_subtitle,
             tip="Open the selected job's synced subtitle in your default app",
         )
+        self.preview_timing_action = self._action(
+            "Preview timing…",
+            Icon.CHOOSE,
+            self._preview_timing,
+            tip="Compare original and synced cue times for the selected job",
+        )
 
         for group in (
             (self.match_action, self.add_action),
@@ -329,6 +336,7 @@ class MainWindow(QMainWindow):
                     self.remove_action,
                     self.clear_action,
                     None,
+                    self.preview_timing_action,
                     self.open_subtitle_action,
                     self.open_folder_action,
                 ),
@@ -364,6 +372,7 @@ class MainWindow(QMainWindow):
             self.retry_action,
             self.remove_action,
             None,
+            self.preview_timing_action,
             self.open_subtitle_action,
             self.open_folder_action,
         ):
@@ -608,6 +617,12 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"Synced subtitle is missing: {output}", 6000)
         elif not QDesktopServices.openUrl(QUrl.fromLocalFile(str(output))):
             self.statusBar().showMessage("Could not open the synced subtitle", 6000)
+
+    @Slot()
+    def _preview_timing(self) -> None:
+        jobs = self.model.jobs_for_rows(self.table.selected_rows())
+        if len(jobs) == 1 and jobs[0].status is JobStatus.SUCCEEDED:
+            show_timing_preview(jobs[0], self)
 
     @Slot()
     def _copy_diagnostics(self) -> None:
@@ -994,9 +1009,9 @@ class MainWindow(QMainWindow):
             any(job.status.is_terminal for job in self.queue.snapshot())
         )
         self.open_folder_action.setEnabled(bool(selected))
-        self.open_subtitle_action.setEnabled(
-            len(selected) == 1 and selected[0].status is JobStatus.SUCCEEDED
-        )
+        completed = len(selected) == 1 and selected[0].status is JobStatus.SUCCEEDED
+        self.open_subtitle_action.setEnabled(completed)
+        self.preview_timing_action.setEnabled(completed)
 
     def _update_status(self) -> None:
         counts = self.queue.counts()

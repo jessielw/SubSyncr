@@ -347,7 +347,7 @@ class JobTableModel(QAbstractTableModel):
                         parts.append(f"took {job.result.duration_seconds:.1f}s")
                 if job.status is JobStatus.SUCCEEDED:
                     parts.append(f"Saved to {job.effective_output}")
-                    parts.append("Use Open synced subtitle from the Queue menu.")
+                    parts.append("Use Preview timing or Open synced subtitle in Queue.")
                 elif job.status in (JobStatus.QUEUED, JobStatus.RUNNING):
                     parts.append(f"Planned output · {job.effective_output}")
                 if _another_track_might_help(job):
