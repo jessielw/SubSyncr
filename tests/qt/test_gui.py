@@ -37,6 +37,7 @@ from subsyncr.core.models import (
 )
 from subsyncr.core.queue import SyncQueue
 from subsyncr.qt.add_job import AddJobDialog
+from subsyncr.qt.history_view import HistoryDialog
 from subsyncr.qt.main_window import MainWindow
 from subsyncr.qt.match_view import COLUMN_TRACK as MATCH_TRACK, BatchMatchDialog
 from subsyncr.qt.queue_view import (
@@ -1119,3 +1120,58 @@ def test_queue_all_skips_episode_conflicts(
     assert item is not None
     item.setCheckState(Qt.CheckState.Checked)
     assert len(dialog.jobs()) == 1
+
+
+def test_completed_rerun_allocates_a_new_output(
+    window: MainWindow,
+    make_job: Callable[..., SyncJob],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    completed = make_job("Show.S01E01")
+    completed.status = JobStatus.SUCCEEDED
+    completed.options.files.overwrite_input = True
+    original = completed.subtitle_path.read_bytes()
+    collision = completed.subtitle_path.with_suffix(".resync.srt")
+    collision.write_text("existing")
+    window.queue.add([completed])
+    pick = ReferenceTrack(ReferenceKind.PGS, 4, "eng", chosen=True)
+
+    def choose(jobs: list[SyncJob], *, rerun: bool) -> dict[str, ReferenceTrack]:
+        assert rerun
+        assert jobs[0].subtitle_path == completed.subtitle_path
+        assert jobs[0].output_path.name.endswith(".resync-2.srt")
+        return {jobs[0].id: pick}
+
+    monkeypatch.setattr(window, "_choose_references", choose)
+    window._rerun_with_reference([completed])
+    done, rerun = window.queue.snapshot()
+    assert done.status is JobStatus.SUCCEEDED
+    assert rerun.id != completed.id
+    assert rerun.reference_track == pick
+    assert not rerun.options.files.overwrite_input
+    assert not rerun.options.files.replace_output
+    assert completed.subtitle_path.read_bytes() == original
+    assert collision.read_text() == "existing"
+
+
+def test_history_can_open_synced_output_as_a_new_reference(
+    window: MainWindow,
+    make_job: Callable[..., SyncJob],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    completed = make_job("Show.S01E01")
+    completed.output_path.write_text("synced")
+    window.store.record(completed, SyncResult(status=JobStatus.SUCCEEDED))
+
+    def use_output(history: HistoryDialog) -> int:
+        history.table.selectRow(0)
+        assert history._rerun.isEnabled()
+        assert history._use_subtitle.isEnabled()
+        history._use_subtitle.click()
+        return history.result()
+
+    monkeypatch.setattr(HistoryDialog, "exec", use_output)
+    opened: list[AddJobDialog] = []
+    monkeypatch.setattr(window, "_run_add_job_dialog", opened.append)
+    window._show_history()
+    assert opened[0].reference.text() == str(completed.output_path)

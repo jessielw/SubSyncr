@@ -9,10 +9,39 @@ from pathlib import Path
 from subsyncr.core.language import parse_subtitle_tags
 from subsyncr.core.models import (
     MatchResult,
+    OutputPolicy,
     SyncJob,
     SyncOptions,
+    default_output_for,
     resolve_output,
 )
+
+
+def rerun_jobs(completed: Iterable[SyncJob], reserved: Iterable[Path]) -> list[SyncJob]:
+    """Prepare independent attempts with fresh, non-replacing destinations."""
+    taken = {path.resolve() for path in reserved}
+    jobs: list[SyncJob] = []
+    for original in completed:
+        prior = original.effective_output
+        output = default_output_for(prior, ".resync")
+        number = 2
+        while output.resolve() in taken or output.exists() or output.is_symlink():
+            output = default_output_for(prior, f".resync-{number}")
+            number += 1
+        taken.add(output.resolve())
+        options = original.options.copy()
+        options.files.output_policy = OutputPolicy.BESIDE_SUBTITLE
+        options.files.replace_output = False
+        job = build_job(
+            original.reference_path,
+            original.subtitle_path,
+            options,
+            language=original.language,
+        )
+        job.output_path = output
+        job.reference_track = original.reference_track
+        jobs.append(job)
+    return jobs
 
 
 def group_key_for(video: Path) -> str:

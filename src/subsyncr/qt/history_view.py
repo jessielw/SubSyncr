@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 )
 
 from subsyncr.core.models import JobStatus, SyncJob
+from subsyncr.core.scanner import needs_ffmpeg
 from subsyncr.core.store import HistoryEntry, JobStore
 from subsyncr.qt.icons import Icon
 from subsyncr.qt.palette import status_color
@@ -49,6 +50,7 @@ class HistoryDialog(QDialog):
         self._limit = max(1, history_limit or 500)
         self._entries: list[HistoryEntry] = []
         self._requeue: list[SyncJob] = []
+        self.action = "requeue"
 
         self.search = QLineEdit(self)
         self.search.setPlaceholderText("Filter by file name...")
@@ -78,12 +80,21 @@ class HistoryDialog(QDialog):
         self.summary = QLabel(self)
         requeue = QPushButton("Requeue selected", self)
         requeue.clicked.connect(self._accept_requeue)
+        self._rerun = QPushButton("Rerun with another track…", self)
+        self._rerun.clicked.connect(lambda: self._accept_completed("rerun"))
+        self._use_subtitle = QPushButton("Use synced subtitle as reference…", self)
+        self._use_subtitle.clicked.connect(
+            lambda: self._accept_completed("use_subtitle")
+        )
+        self.table.itemSelectionChanged.connect(self._update_actions)
         if self._theme is not None:
             self._theme.register(clear, Icon.REMOVE)
             self._theme.register(requeue, Icon.RETRY)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, parent=self)
         buttons.rejected.connect(self.reject)
         buttons.addButton(requeue, QDialogButtonBox.ButtonRole.ActionRole)
+        buttons.addButton(self._rerun, QDialogButtonBox.ButtonRole.ActionRole)
+        buttons.addButton(self._use_subtitle, QDialogButtonBox.ButtonRole.ActionRole)
 
         layout = QVBoxLayout(self)
         layout.setSpacing(SPACING)
@@ -138,6 +149,7 @@ class HistoryDialog(QDialog):
                     )
                 self.table.setItem(row, column, item)
         self.summary.setText(f"{len(self._entries)} entries")
+        self._update_actions()
 
     @Slot()
     def _clear(self) -> None:
@@ -152,11 +164,34 @@ class HistoryDialog(QDialog):
 
     @Slot()
     def _accept_requeue(self) -> None:
-        rows = sorted({index.row() for index in self.table.selectedIndexes()})
-        if not rows:
+        selected = self._selected_entries()
+        if not selected:
             QMessageBox.information(self, "Requeue", "Select one or more rows first.")
             return
-        self._requeue = [self._entries[row].to_job() for row in rows]
+        self._requeue = [entry.to_job() for entry in selected]
+        self.accept()
+
+    def _selected_entries(self) -> list[HistoryEntry]:
+        return [
+            self._entries[index.row()]
+            for index in self.table.selectionModel().selectedRows()
+            if index.row() < len(self._entries)
+        ]
+
+    @Slot()
+    def _update_actions(self) -> None:
+        selected = self._selected_entries()
+        successful = bool(selected) and all(
+            entry.status is JobStatus.SUCCEEDED for entry in selected
+        )
+        self._rerun.setEnabled(
+            successful and all(needs_ffmpeg(entry.reference_path) for entry in selected)
+        )
+        self._use_subtitle.setEnabled(successful and len(selected) == 1)
+
+    def _accept_completed(self, action: str) -> None:
+        self.action = action
+        self._requeue = [entry.to_job() for entry in self._selected_entries()]
         self.accept()
 
     def jobs(self) -> list[SyncJob]:

@@ -55,6 +55,7 @@ from subsyncr.core.embedded import IMAGE_CODECS, PGS_CODEC, Track
 from subsyncr.core.engine import can_choose_reference, first_capable
 from subsyncr.core.engines import EngineId
 from subsyncr.core.models import JobStatus, ReferenceTrack, SyncJob
+from subsyncr.core.planner import rerun_jobs
 from subsyncr.core.queue import QueueCounts, SyncQueue
 from subsyncr.core.scanner import MEDIA_EXTENSIONS, SUBTITLE_EXTENSIONS, needs_ffmpeg
 from subsyncr.core.speech_cache import SpeechCache
@@ -75,7 +76,7 @@ from subsyncr.qt.sizing import (
 )
 from subsyncr.qt.splitter import GripSplitter
 from subsyncr.qt.theme import ThemeManager, apply_theme
-from subsyncr.qt.widgets import FFmpegStatusLabel
+from subsyncr.qt.widgets import FFmpegStatusLabel, run_off_thread
 
 _MAX_LOG_BLOCKS = 5000
 
@@ -362,6 +363,16 @@ class MainWindow(QMainWindow):
                 menu.addAction(action)
         menu.addSeparator()
         menu.addMenu(self._reference_menu(menu))
+        selected = self.model.jobs_for_rows(self.table.selected_rows())
+        if selected and all(job.status is JobStatus.SUCCEEDED for job in selected):
+            rerun = menu.addAction("Rerun with another track…")
+            rerun.setEnabled(all(needs_ffmpeg(job.reference_path) for job in selected))
+            rerun.triggered.connect(lambda: self._rerun_with_reference(selected))
+            use_subtitle = menu.addAction("Use synced subtitle as reference…")
+            use_subtitle.setEnabled(len(selected) == 1)
+            use_subtitle.triggered.connect(
+                lambda: self._use_synced_subtitle(selected[0])
+            )
         menu.exec(self.table.viewport().mapToGlobal(position))
         # A track read still running has nowhere to show its answer now.
         self._track_menu = None
@@ -857,7 +868,13 @@ class MainWindow(QMainWindow):
     def _show_history(self) -> None:
         dialog = HistoryDialog(self.store, self.config.history_limit, self)
         if dialog.exec() == QDialog.DialogCode.Accepted:
-            self._queue_jobs(dialog.jobs(), "Requeued")
+            jobs = dialog.jobs()
+            if dialog.action == "rerun":
+                self._rerun_with_reference(jobs)
+            elif dialog.action == "use_subtitle":
+                self._use_synced_subtitle(jobs[0])
+            else:
+                self._queue_jobs(jobs, "Requeued")
 
     def _choose_references(
         self, jobs: list[SyncJob], *, rerun: bool = False
@@ -876,6 +893,30 @@ class MainWindow(QMainWindow):
         if changed < len(picks):
             message += f" · {len(picks) - changed} jobs no longer editable"
         self.statusBar().showMessage(message, 6000)
+
+    def _rerun_with_reference(self, completed: list[SyncJob]) -> None:
+        reserved = [job.effective_output for job in self.queue.snapshot()]
+        try:
+            jobs = run_off_thread(lambda: rerun_jobs(completed, reserved))
+        except OSError as exc:
+            QMessageBox.warning(self, "Rerun with another track", str(exc))
+            return
+        if (picks := self._choose_references(jobs, rerun=True)) is None:
+            return
+        for job in jobs:
+            job.reference_track = picks[job.id]
+        self._queue_jobs(jobs, "Queued")
+
+    def _use_synced_subtitle(self, completed: SyncJob) -> None:
+        output = completed.effective_output
+        if not run_off_thread(output.is_file):
+            QMessageBox.information(
+                self,
+                "Use synced subtitle as reference",
+                f"Synced subtitle is missing.\n{output}",
+            )
+            return
+        self._run_add_job_dialog(self._build_add_job_dialog(reference=output))
 
     @Slot()
     def _show_settings(self) -> None:
