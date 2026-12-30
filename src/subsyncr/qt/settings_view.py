@@ -182,8 +182,6 @@ class SettingsDialog(QDialog):
         self.match_threshold.setValue(config.match_threshold)
         self.recursive_scan = QCheckBox("Scan subfolders by default", page)
         self.recursive_scan.setChecked(config.recursive_scan)
-        self.auto_start = QCheckBox("Start the queue as soon as jobs are added", page)
-        self.auto_start.setChecked(config.auto_start)
         self.output_suffix = QLineEdit(config.output_suffix, page)
         self.output_suffix.setToolTip(
             "Inserted before the extension, so ep.en.srt becomes ep.en.synced.srt."
@@ -217,7 +215,6 @@ class SettingsDialog(QDialog):
         form.addRow("Concurrent jobs", self.concurrency)
         form.addRow("Default similarity threshold", self.match_threshold)
         form.addRow("", self.recursive_scan)
-        form.addRow("", self.auto_start)
         form.addRow("Output suffix", self.output_suffix)
         form.addRow("History entries to keep", self.history_limit)
         form.addRow("", self.speech_cache)
@@ -741,7 +738,6 @@ class SettingsDialog(QDialog):
             output_suffix=self.output_suffix.text().strip(),
             speech_cache_enabled=self.speech_cache.isChecked(),
             history_limit=self.history_limit.value(),
-            auto_start=self.auto_start.isChecked(),
             # Not editable here, but it is a saved setting: dropping it would
             # reset the match dialog's toggle every time settings are saved.
             fast_mode=self._config.fast_mode,

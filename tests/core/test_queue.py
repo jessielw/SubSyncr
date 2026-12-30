@@ -108,6 +108,31 @@ def _drain(queue: SyncQueue, timeout: float = 10.0) -> None:
     raise AssertionError("queue did not drain")
 
 
+def test_jobs_added_during_a_run_wait_for_next_start(
+    build_queue: Callable[..., SyncQueue], make_job: Callable[..., SyncJob]
+) -> None:
+    running = threading.Event()
+    idle = threading.Event()
+    queue = build_queue(
+        callbacks=QueueCallbacks(
+            running_changed=lambda active: (running if active else idle).set()
+        )
+    )
+    first, held = make_job("First"), make_job("Second")
+    FakeProcess.delay = 0.25
+    queue.add([first])
+    queue.start()
+    assert running.wait(5)
+    queue.add([held], wait_for_start=True)
+    assert idle.wait(5)
+    assert first.status is JobStatus.SUCCEEDED
+    assert held.status is JobStatus.QUEUED
+    assert queue.counts().ready == 1
+    _drain(queue)
+    assert held.status is JobStatus.SUCCEEDED
+    queue.shutdown()
+
+
 def test_jobs_run_and_report_success(
     build_queue: Callable[..., SyncQueue], make_job: Callable[..., SyncJob]
 ) -> None:

@@ -112,8 +112,6 @@ class AppConfig:
     output_suffix: str = ".synced"
     speech_cache_enabled: bool = True
     history_limit: int = 2000
-    # Start draining as soon as work is queued, rather than waiting for a click.
-    auto_start: bool = True
     # Default state of the per-batch "sample the audio" toggle.
     fast_mode: bool = False
     log_level: LogLevel = LogLevel.INFO
@@ -145,7 +143,6 @@ class AppConfig:
             "output_suffix": self.output_suffix,
             "speech_cache_enabled": self.speech_cache_enabled,
             "history_limit": self.history_limit,
-            "auto_start": self.auto_start,
             "fast_mode": self.fast_mode,
             "log_level": self.log_level.value,
             "log_retention_days": self.log_retention_days,
@@ -169,7 +166,6 @@ class AppConfig:
                 value.get("speech_cache_enabled", default.speech_cache_enabled)
             ),
             history_limit=_int(value.get("history_limit"), default.history_limit),
-            auto_start=bool(value.get("auto_start", default.auto_start)),
             fast_mode=bool(value.get("fast_mode", default.fast_mode)),
             log_level=LogLevel.parse(value.get("log_level"), default.log_level),
             log_retention_days=_int(

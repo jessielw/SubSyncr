@@ -35,7 +35,6 @@ def test_round_trip(tmp_path: Path) -> None:
 def test_missing_file_yields_defaults(tmp_path: Path) -> None:
     loaded = AppConfig.load(tmp_path / "absent.json")
     assert loaded.concurrency == default_concurrency()
-    assert loaded.auto_start is True
 
 
 def test_corrupt_file_yields_defaults(tmp_path: Path) -> None:
@@ -59,10 +58,8 @@ def test_default_concurrency_is_sane() -> None:
     assert 1 <= value <= MAX_CONCURRENCY
 
 
-def test_auto_start_round_trips(tmp_path: Path) -> None:
-    path = tmp_path / "config.json"
-    AppConfig(auto_start=False).save(path)
-    assert AppConfig.load(path).auto_start is False
+def test_legacy_auto_start_is_ignored() -> None:
+    assert "auto_start" not in AppConfig.from_dict({"auto_start": True}).to_dict()
 
 
 def test_theme_defaults_to_automatic() -> None:

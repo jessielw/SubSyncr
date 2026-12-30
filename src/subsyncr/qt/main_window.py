@@ -806,14 +806,12 @@ class MainWindow(QMainWindow):
             self.config.save()
 
     def _queue_jobs(self, jobs: list[SyncJob], verb: str) -> None:
-        added = self.queue.add(jobs)
+        added = self.queue.add(jobs, wait_for_start=True)
         if not added:
             return
         groups = self.queue.pending_groups()
         detail = f"{verb} {added} jobs across {groups} videos"
-        if self.config.auto_start:
-            self.queue.start()
-            detail += " - running"
+        detail += " · Review tracks, then click Start queue"
         self.statusBar().showMessage(detail, 6000)
 
     def _selected_ids(self) -> list[str]:
@@ -871,7 +869,6 @@ class MainWindow(QMainWindow):
         self.config.output_suffix = updated.output_suffix
         self.config.speech_cache_enabled = updated.speech_cache_enabled
         self.config.history_limit = updated.history_limit
-        self.config.auto_start = updated.auto_start
         self.config.log_level = updated.log_level
         self.config.log_retention_days = updated.log_retention_days
         logger.set_level(updated.log_level)

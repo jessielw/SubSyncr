@@ -225,6 +225,7 @@ class SyncQueue:
         self._unresolvable: set[str] = set()
         self._probers: list[threading.Thread] = []
         if self._jobs:
+        self._awaiting_start: set[str] = set()
             self._resolve_in_background()
 
     # -- inspection ------------------------------------------------------
@@ -299,11 +300,12 @@ class SyncQueue:
     def pending_groups(self) -> int:
         """How many distinct worker processes the remaining work needs."""
         with self._lock:
-            return len({_batch_key(job) for job in self._runnable()})
+            return len({_batch_key(job) for job in self._pending()})
 
     # -- mutation --------------------------------------------------------
 
-    def add(self, jobs: Iterable[SyncJob]) -> int:
+    def add(self, jobs: Iterable[SyncJob], *, wait_for_start: bool = False) -> int:
+        """Queue jobs, optionally holding them outside the current drain."""
         additions = list(jobs)
         if not additions:
             return 0
@@ -312,13 +314,15 @@ class SyncQueue:
             self._persist()
         self._notify_queue_changed()
         self._resolve_in_background()
-        if self._draining:
+        if self._draining and not wait_for_start:
             self._ensure_workers()
         return len(additions)
 
     def set_reference(
         self, job_ids: Iterable[str], track: ReferenceTrack | None
     ) -> int:
+            if wait_for_start:
+                self._awaiting_start.update(job.id for job in additions)
         """Pin what these jobs align against; None goes back to automatic.
 
         A failed, cancelled or low-quality job is queued again, since a new
@@ -390,6 +394,7 @@ class SyncQueue:
 
     def set_enabled(self, job_id: str, enabled: bool) -> bool:
         with self._editing():
+            self._awaiting_start.difference_update(removable)
             job = next((item for item in self._jobs if item.id == job_id), None)
             if job is None or job.status is not JobStatus.QUEUED:
                 return False
@@ -450,6 +455,7 @@ class SyncQueue:
     def cancel_all(self) -> int:
         """Ask every running worker to stop. Returns without waiting for them."""
         with self._lock:
+            self._awaiting_start.clear()
             self._draining = False
             processes = list(dict.fromkeys(self._processes.values()))
         self._stop_processes(processes)
@@ -519,7 +525,7 @@ class SyncQueue:
                 self._workers.append(worker)
                 worker.start()
 
-    def _runnable(self) -> list[SyncJob]:
+    def _pending(self) -> list[SyncJob]:
         return [
             job for job in self._jobs if job.enabled and job.status is JobStatus.QUEUED
         ]
@@ -551,6 +557,9 @@ class SyncQueue:
                     if tracks is None
                     else reference.choose(tracks, job.options, job.language)
                 )
+    def _runnable(self) -> list[SyncJob]:
+        return [job for job in self._pending() if job.id not in self._awaiting_start]
+
                 with self._lock:
                     if self._shutdown:
                         return
