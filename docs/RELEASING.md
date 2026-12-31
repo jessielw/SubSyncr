@@ -20,7 +20,7 @@
 
 ## Clean-machine checks (each supported platform)
 
-Record OS version, architecture, archive SHA-256, and results in the draft release.
+Record OS version, architecture, archive SHA-256, and results before tagging.
 Allow 30-60 minutes per platform. These checks require actual target machines or VMs;
 local source tests and a successful build do not substitute for them.
 
@@ -41,7 +41,7 @@ local source tests and a successful build do not substitute for them.
 - [ ] Review matching and settings at 100% and 150% scaling in light/dark themes;
       test drag/drop, keyboard access, Help links, and Copy diagnostics.
 
-## Publish deliberately
+## Publish from a version tag
 
 1. Review `git status` and the intended public history. Local handoff files,
    assistant state, environments, credentials, and media files must stay excluded.
@@ -50,15 +50,19 @@ local source tests and a successful build do not substitute for them.
    `<version>` or `v<version>`, exactly matching `__version__` (for example
    `0.1.0`, `v0.1.0`, or `0.1.0-dev.1`). Pre-release suffixes become GitHub
    pre-releases.
-2. After checks pass and publication is authorized, create and push that tag.
-   The workflow assembles a **draft** release with the platform archives and a
-   `SHA256SUMS.txt` manifest. Check the version displayed by each app.
-3. Copy the relevant changelog entry into the draft; record clean-machine results
-   and known limitations. Check the SHA-256 manifest against downloaded artifacts.
-4. Publish the release and change repository visibility only after reviewing the
-   final artifacts. Apple Developer ID signing/notarization remains a separate
-   release decision; 0.1.0 uses PyInstaller's ad-hoc signing on macOS. Ad-hoc signing
-   does not establish developer identity or remove Gatekeeper's first-launch check.
+2. After reviewing the candidate archives, tag the release commit and push the tag.
+
+   ```sh
+   git tag -a 0.2.0 -m "0.2.0"
+   git push origin 0.2.0
+   ```
+
+3. Watch the **Release** workflow. After all four builds pass, GitHub publishes the
+   release with the platform archives, `SHA256SUMS.txt`, and release notes from
+   the matching `CHANGELOG.md` section and GitHub's generated notes. Manual
+   workflow runs produce build artifacts for review.
+4. Check the published SHA-256 manifest against the downloaded archives. The
+   macOS builds use ad-hoc signing, so Gatekeeper can require first-launch approval.
 
 ## Known deployment limits
 

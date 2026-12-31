@@ -1,11 +1,8 @@
 name: Release
 
-# A version tag (0.1.0, v0.1.0, 0.1.0-dev.1, ...) builds every platform and
-# opens a *draft* release with the archives attached, so nothing is public
-# until it has been looked at. Tags with a pre-release suffix are drafted as
-# pre-releases. A manual run
-# builds the same archives as workflow artifacts and publishes nothing, which
-# is how to dry-run this file.
+# Pushing a version tag builds every platform and publishes a GitHub release.
+# Tags with a pre-release suffix publish as pre-releases. A manual run builds
+# the same archives as workflow artifacts for a dry run.
 on:
   push:
     tags:
@@ -23,6 +20,7 @@ concurrency:
 jobs:
   build:
     name: Build (${{ matrix.target }})
+    if: github.event_name == 'workflow_dispatch' || !github.event.deleted
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -87,7 +85,6 @@ jobs:
             echo "::error::tag $GITHUB_REF_NAME does not match __version__ $version"
             exit 1
           fi
-          echo "value=$version" >> "$GITHUB_OUTPUT"
           echo "archive=SubSyncr-$version-${{ matrix.target }}" >> "$GITHUB_OUTPUT"
 
       - name: Build
@@ -136,14 +133,19 @@ jobs:
           retention-days: 7
 
   release:
-    name: Draft release
+    name: Publish release
     needs: build
-    if: github.ref_type == 'tag'
+    if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
     runs-on: ubuntu-latest
     permissions:
       contents: write
 
     steps:
+      - name: Checkout changelog
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Download artifacts
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
         with:
@@ -167,12 +169,24 @@ jobs:
           cd artifacts
           sha256sum SubSyncr-* > SHA256SUMS.txt
 
-      - name: Create draft release
+      - name: Extract version notes
+        shell: bash
+        run: |
+          awk -v heading="## [${GITHUB_REF_NAME#v}]" '
+            /^## / {
+              if (in_section) exit
+              in_section = ($0 == heading || index($0, heading " ") == 1)
+              next
+            }
+            in_section { print }
+          ' CHANGELOG.md > release-notes.md
+
+      - name: Publish GitHub release
         uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64  # v3.0.3
         with:
-          draft: true
           prerelease: ${{ steps.kind.outputs.prerelease }}
           name: SubSyncr ${{ github.ref_name }}
+          body_path: release-notes.md
           generate_release_notes: true
           files: artifacts/*
           fail_on_unmatched_files: true
