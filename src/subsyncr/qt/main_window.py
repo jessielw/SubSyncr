@@ -899,7 +899,7 @@ class MainWindow(QMainWindow):
     @Slot()
     def _start_queue(self) -> None:
         self.statusBar().clearMessage()
-        self.queue.start()
+        self.queue.start(ffmpeg_path=self.config.sync.environment.ffmpeg_path)
 
     def _selected_ids(self) -> list[str]:
         return [job.id for job in self.model.jobs_for_rows(self.table.selected_rows())]
@@ -914,7 +914,9 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _retry_selected(self) -> None:
-        self.queue.retry(self._selected_ids())
+        self.queue.retry(
+            self._selected_ids(), ffmpeg_path=self.config.sync.environment.ffmpeg_path
+        )
 
     @Slot()
     def _cancel_selected(self) -> None:

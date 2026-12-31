@@ -411,13 +411,30 @@ class SyncQueue:
         self._notify_queue_changed()
         return len(removable)
 
-    def retry(self, job_ids: Iterable[str]) -> int:
+    def _refresh_ffmpeg_path(self, job: SyncJob, ffmpeg_path: str | None) -> bool:
+        if (
+            ffmpeg_path is None
+            or job.options.environment.ffmpeg_path == ffmpeg_path
+            or not needs_ffmpeg(job.reference_path)
+        ):
+            return False
+        job.options = replace(
+            job.options,
+            environment=replace(job.options.environment, ffmpeg_path=ffmpeg_path),
+        )
+        if job.reference_track is not None and not job.reference_track.chosen:
+            job.reference_track = None
+        self._unresolvable.discard(job.id)
+        return True
+
+    def retry(self, job_ids: Iterable[str], *, ffmpeg_path: str | None = None) -> int:
         wanted = set(job_ids)
         changed: list[SyncJob] = []
         with self._editing():
             for job in self._jobs:
                 if job.id in wanted and job.status.is_retryable:
                     job.reset_for_retry()
+                    self._refresh_ffmpeg_path(job, ffmpeg_path)
                     # The video may be readable now, if it was not before.
                     self._unresolvable.discard(job.id)
                     changed.append(job)
@@ -463,12 +480,23 @@ class SyncQueue:
 
     # -- execution -------------------------------------------------------
 
-    def start(self) -> None:
-        with self._lock:
+    def start(self, *, ffmpeg_path: str | None = None) -> None:
+        with self._editing():
             if self._shutdown:
                 return
+            changed = [
+                job
+                for job in self._pending()
+                if self._refresh_ffmpeg_path(job, ffmpeg_path)
+            ]
+            if changed:
+                self._persist()
             self._awaiting_start.clear()
             self._draining = True
+        for job in changed:
+            self._emit_job_changed(job)
+        if changed:
+            self._resolve_in_background()
         self._ensure_workers()
         self._notify_queue_changed()
 
@@ -591,22 +619,26 @@ class SyncQueue:
         changed: list[SyncJob] = []
         with self._resolve_lock:
             with self._lock:
-                todo = [job for job in self._jobs if self._needs_resolving(job)]
-            for job in todo:
+                todo = [
+                    (job, job.options)
+                    for job in self._jobs
+                    if self._needs_resolving(job)
+                ]
+            for job, options in todo:
                 tracks = self._probe.tracks(
-                    job.reference_path, job.options.environment.ffmpeg_path
+                    job.reference_path, options.environment.ffmpeg_path
                 )
                 choice = (
                     None
                     if tracks is None
                     else reference.choose(
-                        tracks, job.options, job.language, engine=first_capable(job)
+                        tracks, options, job.language, engine=first_capable(job)
                     )
                 )
                 with self._lock:
                     if self._shutdown:
                         return
-                    if not self._needs_resolving(job):
+                    if job.options is not options or not self._needs_resolving(job):
                         continue
                     if tracks is None:
                         # Saving "audio" here would quietly drop PGS for good;

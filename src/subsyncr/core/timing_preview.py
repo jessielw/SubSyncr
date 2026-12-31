@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from unicodedata import normalize
@@ -43,6 +44,7 @@ class TimingPreview:
     original_count: int
     matched_count: int
     samples: tuple[TimingSample, ...]
+    modified_since_sync: tuple[str, ...] = ()
 
 
 def _read_cues(path: Path, configured_encoding: str, label: str) -> list[Cue]:
@@ -81,7 +83,9 @@ def _match_cues(before: list[Cue], after: list[Cue]) -> list[TimingSample]:
     ]
 
 
-def compare_job_timings(job: SyncJob) -> TimingPreview:
+def compare_job_timings(
+    job: SyncJob, *, finished_at: float | None = None
+) -> TimingPreview:
     """Read and compare the files currently on disk for a completed job."""
     original = job.subtitle_path
     synced = job.effective_output
@@ -120,4 +124,12 @@ def compare_job_timings(job: SyncJob) -> TimingPreview:
             matches[1:-1], key=lambda match: abs(match.before.start_ms - midpoint)
         )
         samples = (matches[0], middle, matches[-1])
-    return TimingPreview(original, synced, len(before), len(matches), samples)
+    modified = []
+    if finished_at is not None:
+        for path, label in ((original, original_label), (synced, "synced subtitle")):
+            with suppress(OSError):
+                if path.stat().st_mtime > finished_at:
+                    modified.append(label)
+    return TimingPreview(
+        original, synced, len(before), len(matches), samples, tuple(modified)
+    )

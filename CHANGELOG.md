@@ -18,6 +18,8 @@
   In-place results use the saved original backup when available.
 - **Review uncertain matches** filters the batch review to close fuzzy matches
   and episode or date conflicts while preserving which pairings are checked.
+- The packaged smoke test can verify that the worker extracts the selected
+  subtitle track from a generated MKV.
 
 ### Changed
 
@@ -34,6 +36,8 @@
   below the queue.
 - **Add job** and **Match folders** warn when selected media needs missing
   FFmpeg tools and identify existing output files before queueing.
+- History previews flag subtitle files with a modification time after the
+  selected run finished.
 
 ### Fixed
 
@@ -41,6 +45,8 @@
   fallback engines must support the source selected for the job.
 - Changing scan inputs clears the previous pairings. An empty scan leaves
   nothing to queue.
+- **Start queue** and **Retry** use the current FFmpeg folder for pending media
+  jobs so correcting it in Settings also fixes jobs already in the queue.
 
 ## [0.1.3] - 2026-12-2
 

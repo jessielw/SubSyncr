@@ -17,7 +17,13 @@ import pytest
 from subsyncr.core import queue as queue_module
 from subsyncr.core.config import AppConfig
 from subsyncr.core.engines import EngineId
-from subsyncr.core.models import JobStatus, SyncJob, SyncResult
+from subsyncr.core.models import (
+    JobStatus,
+    ReferenceKind,
+    ReferenceTrack,
+    SyncJob,
+    SyncResult,
+)
 from subsyncr.core.queue import QueueCallbacks, SyncQueue
 from subsyncr.core.speech_cache import SpeechCache
 from subsyncr.core.store import JobStore
@@ -232,6 +238,38 @@ def test_running_jobs_cannot_be_removed(
         time.sleep(0.01)
     assert queue.remove([job.id]) == 0
     queue.shutdown()
+
+
+@pytest.mark.parametrize("retry", [False, True])
+def test_media_jobs_use_updated_ffmpeg_folder(
+    build_queue: Callable[..., SyncQueue],
+    make_job: Callable[..., SyncJob],
+    retry: bool,
+) -> None:
+    queue = build_queue()
+    job = make_job()
+    job.options.environment.ffmpeg_path = "missing tools"
+    track = ReferenceTrack(ReferenceKind.TEXT, 1, "eng", chosen=True)
+    job.reference_track = track
+    queue.add([job], wait_for_start=True)
+    try:
+        if retry:
+            FakeProcess.result_status = JobStatus.FAILED
+            _drain(queue)
+            assert job.status is JobStatus.FAILED
+            queue.stop()
+            FakeProcess.result_status = JobStatus.SUCCEEDED
+            assert queue.retry([job.id], ffmpeg_path="fixed tools") == 1
+            queue.start()
+        else:
+            queue.start(ffmpeg_path="fixed tools")
+        _drain(queue)
+        spec = FakeProcess.instances[-1].spec
+        assert job.status is JobStatus.SUCCEEDED
+        assert spec["options"]["environment"]["ffmpeg_path"] == "fixed tools"
+        assert spec["reference_track"] == track.to_dict()
+    finally:
+        queue.shutdown()
 
 
 def test_clear_finished_keeps_pending_work(

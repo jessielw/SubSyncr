@@ -28,8 +28,14 @@ local source tests and a successful build do not substitute for them.
       verify documented Gatekeeper steps and both Intel/Apple Silicon artifacts.
 - [ ] Sync two subtitle files with a known offset. Verify output timing, Unicode
       text, and logs. Open a second GUI and confirm it refuses the same data folder.
-- [ ] Try an audio reference without ffmpeg; configure its folder and rerun. Check
-      alass/lapse first-use downloads and a network failure with a useful error.
+- [ ] Try an MKV reference with an invalid FFmpeg folder. After the job fails,
+      correct the folder in Settings and use **Retry** on the same job. Verify an
+      embedded track can be selected and the completed row exposes **Preview
+      timing** and **Open output folder**. Open an older History preview after
+      replacing its output and verify the modified-file notice.
+- [ ] Run `python packaging/smoke_test.py <packaged-executable> --ffmpeg-dir <folder>`
+      to verify the frozen worker extracts a selected track from a generated MKV.
+      Check alass/lapse first-use downloads and a network failure with a useful error.
 - [ ] Cancel a running group, retry, quit, reopen, and check pending work/history.
       Confirm low-quality/failed jobs preserve existing outputs and originals.
 - [ ] Review matching and settings at 100% and 150% scaling in light/dark themes;

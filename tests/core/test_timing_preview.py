@@ -1,6 +1,7 @@
 """Compare timings from actual subtitle files, including in-place results."""
 
 from collections.abc import Callable
+import os
 from pathlib import Path
 
 import pysubs2
@@ -78,3 +79,18 @@ def test_missing_backup_cannot_be_reconstructed(
     with pytest.raises(PreviewError, match="original backup is missing"):
         compare_job_timings(job)
     assert not backup_path_for(job.subtitle_path).exists()
+
+
+def test_old_history_preview_flags_a_replaced_output(
+    make_job: Callable[..., SyncJob],
+) -> None:
+    job = make_job()
+    _write(job.subtitle_path, [(1000, "One")])
+    _write(job.output_path, [(3000, "One")])
+    os.utime(job.subtitle_path, (100, 100))
+    os.utime(job.output_path, (300, 300))
+
+    preview = compare_job_timings(job, finished_at=200)
+
+    assert preview.modified_since_sync == ("synced subtitle",)
+    assert preview.samples[0].shift_ms == 2000

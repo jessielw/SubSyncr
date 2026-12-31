@@ -198,7 +198,8 @@ class HistoryDialog(QDialog):
     def _preview_timing(self) -> None:
         selected = self._selected_entries()
         if len(selected) == 1 and selected[0].status is JobStatus.SUCCEEDED:
-            show_timing_preview(selected[0].to_job(), self)
+            entry = selected[0]
+            show_timing_preview(entry.to_job(), self, finished_at=entry.finished_at)
 
     def _accept_completed(self, action: str) -> None:
         self.action = action

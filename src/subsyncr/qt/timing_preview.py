@@ -115,13 +115,26 @@ class TimingPreviewDialog(QDialog):
         layout.setSpacing(SPACING)
         layout.addLayout(files)
         layout.addWidget(self.table, 1)
+        if preview.modified_since_sync:
+            changed = " and ".join(preview.modified_since_sync)
+            notice = QLabel(
+                f"Files modified after this run: {changed}. "
+                "The preview uses the current files on disk.",
+                self,
+            )
+            notice.setWordWrap(True)
+            layout.addWidget(notice)
         layout.addWidget(status)
         layout.addWidget(buttons)
 
 
-def show_timing_preview(job: SyncJob, parent: QWidget) -> None:
+def show_timing_preview(
+    job: SyncJob, parent: QWidget, *, finished_at: float | None = None
+) -> None:
     try:
-        preview = run_off_thread(lambda: compare_job_timings(job))
+        preview = run_off_thread(
+            lambda: compare_job_timings(job, finished_at=finished_at)
+        )
     except PreviewError as exc:
         message = QMessageBox(parent)
         message.setWindowTitle("Subtitle timing preview")
