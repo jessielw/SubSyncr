@@ -11,10 +11,15 @@
   `Subs/Show.S01E01/2_English.srt` using the folder they are in.
 - **Assign unmatched** in the match review gives a video any scanned subtitles
   that matched nothing, most similar first. **Choose subtitles** accepts several
-  files at once.
+  files at once, and files can be dropped onto a video's row.
+- **Add job** offers the matching subtitles it finds near the chosen video.
+- Matching reads episode numbers without a season, such as `Show - 05`,
+  `Show Ep 5` and `Show S2 - 05`, and flags pairs whose numbers differ.
 
 ### Changed
 
+- Dropping several folders, or folders and files together, uses everything that
+  was dropped.
 - Dropping one video with any number of subtitles, or only subtitles, opens
   **Add job** with them filled in.
 - One episode can take subtitles in different languages from different releases.

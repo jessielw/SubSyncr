@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
 from pathlib import Path
+import threading
 
-from PySide6.QtCore import QSignalBlocker, Qt, Slot
+from PySide6.QtCore import QSignalBlocker, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QDragEnterEvent, QDropEvent
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -13,6 +15,7 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QLabel,
     QLineEdit,
+    QPushButton,
     QVBoxLayout,
     QWidget,
 )
@@ -32,6 +35,7 @@ from subsyncr.core.models import (
     default_output_for,
     resolve_output,
 )
+from subsyncr.core.nearby import nearby_subtitles
 from subsyncr.core.output import PathIdentities
 from subsyncr.core.planner import build_job
 from subsyncr.core.scanner import (
@@ -54,7 +58,13 @@ from subsyncr.qt.widgets import (
 _SUB_FORMAT_NOTE = "The .sub format cannot be written; the output will be .srt."
 
 
+# Typing a path changes the reference on every key; wait for a pause.
+_SUGGEST_DELAY_MS = 300
+
+
 class AddJobDialog(QDialog):
+    _nearby_found = Signal(str, object)
+
     def __init__(
         self,
         options: SyncOptions,
@@ -80,10 +90,20 @@ class AddJobDialog(QDialog):
         self.reference = PathField(
             file_filter=MEDIA_FILTER,
             caption="Select the reference",
-            on_change=self._files_changed,
+            on_change=self._reference_changed,
             parent=self,
         )
         self.subtitles = SubtitleList(on_change=self._files_changed, parent=self)
+        self._nearby: list[Path] = []
+        self.suggest = QPushButton(self)
+        self.suggest.clicked.connect(self._add_nearby)
+        self.suggest.hide()
+        self._suggest_timer = QTimer(self)
+        self._suggest_timer.setSingleShot(True)
+        self._suggest_timer.setInterval(_SUGGEST_DELAY_MS)
+        self._suggest_timer.timeout.connect(self._look_nearby)
+        self._nearby_found.connect(self._show_nearby)
+        self.finished.connect(lambda _: self._suggest_timer.stop())
         self.output = QLineEdit(self)
         self.output.textEdited.connect(self._mark_output_edited)
         self.output.textChanged.connect(self._validate)
@@ -126,6 +146,7 @@ class AddJobDialog(QDialog):
         form = QFormLayout()
         form.addRow("Reference", self.reference)
         form.addRow("Subtitles", self.subtitles)
+        form.addRow("", self.suggest)
         form.addRow("Engine", self.engine)
         form.addRow("Output", self.output)
         form.addRow("", self.overwrite)
@@ -164,7 +185,55 @@ class AddJobDialog(QDialog):
         self._output_edited = True
 
     @Slot()
+    def _reference_changed(self) -> None:
+        self._nearby = []
+        self._suggest_timer.start()
+        self._files_changed()
+
+    @Slot()
+    def _look_nearby(self) -> None:
+        """Look for the video's subtitles on a thread: it may be on a slow share."""
+        text = self.reference.text()
+        video = Path(text)
+        suffix = self._output_suffix
+        if video.suffix.casefold() not in MEDIA_EXTENSIONS:
+            return
+
+        def work() -> None:
+            found: list[Path] = []
+            # Only a suggestion, so an unreadable folder just offers nothing.
+            with suppress(OSError):
+                if video.is_file():
+                    found = nearby_subtitles(video, output_suffix=suffix)
+            # The dialog may have gone while this was reading.
+            with suppress(RuntimeError):
+                self._nearby_found.emit(text, found)
+
+        threading.Thread(target=work, daemon=True, name="subsyncr-nearby").start()
+
+    @Slot(str, object)
+    def _show_nearby(self, reference: str, found: list[Path]) -> None:
+        if reference != self.reference.text():
+            return  # An answer about a video since replaced.
+        self._nearby = found
+        self._update_suggestion()
+
+    def _update_suggestion(self) -> None:
+        listed = set(self.subtitles.paths())
+        fresh = [path for path in self._nearby if path not in listed]
+        count = len(fresh)
+        noun = "subtitle" if count == 1 else "subtitles"
+        self.suggest.setText(f"Add {count} matching {noun} found near this video")
+        self.suggest.setToolTip("\n".join(str(path) for path in fresh))
+        self.suggest.setVisible(bool(fresh))
+
+    @Slot()
+    def _add_nearby(self) -> None:
+        self.subtitles.add_paths(self._nearby)
+
+    @Slot()
     def _files_changed(self) -> None:
+        self._update_suggestion()
         subtitles = self.subtitles.paths()
         if len(subtitles) > 1:
             # One name cannot serve several files, so a typed one is dropped.

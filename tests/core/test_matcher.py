@@ -5,14 +5,18 @@ from __future__ import annotations
 from collections.abc import Callable
 from pathlib import Path
 
+import pytest
+
 from subsyncr.core.matcher import (
     build_subtitle_groups,
     extract_identifier,
+    identifier_conflict,
     normalize_name,
     propose_matches,
     rank_subtitles,
 )
 from subsyncr.core.models import MatchMethod, SyncOptions
+from subsyncr.core.nearby import nearby_subtitles
 from subsyncr.core.planner import jobs_from_matches
 from subsyncr.core.scanner import scan_media, scan_subtitles
 
@@ -280,3 +284,65 @@ def test_ranking_puts_the_same_episode_first() -> None:
         "Show.S01E01.srt",
         "Other.srt",
     ]
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("Show - 05", "e5"),
+        ("[Group] Show - 05v2 [1080p][ABCD1234]", "e5"),
+        ("Show_-_05_(720p)", "e5"),
+        ("Show - 1071 - Title", "e1071"),
+        ("Show Ep 5", "e5"),
+        ("Show E05", "e5"),
+        ("Show S2 - 05 [1080p]", "s2e5"),
+        ("Film - 2012", None),
+        ("Film - 05.5", None),
+        ("Film-02", None),
+        ("Show - 1080p", None),
+        ("Wall E 2008", None),
+    ],
+)
+def test_episode_numbers_without_a_season(name: str, expected: str | None) -> None:
+    assert extract_identifier(name) == expected
+
+
+def test_seasonless_numbers_conflict_only_where_comparable() -> None:
+    assert identifier_conflict("e5", "e6")
+    assert identifier_conflict("e5", "s1e6")
+    assert not identifier_conflict("e5", "s1e5")
+    assert not identifier_conflict("e30", "s2e5")
+    assert identifier_conflict("s1e5", "s2e5")
+    assert not identifier_conflict("e5", None)
+
+
+def test_anime_numbering_pairs_the_right_episode() -> None:
+    videos = [Path(f"[Grp] Long Show - 0{n} [1080p].mkv") for n in (5, 6)]
+    subtitles = [Path(f"[Other] Long Show - 0{n}.en.srt") for n in (6, 7)]
+    plan = propose_matches(videos, subtitles)
+    assert [(m.video, m.subtitle) for m in plan.matched] == [(videos[1], subtitles[0])]
+
+
+def test_a_bare_number_does_not_pair_different_shows() -> None:
+    plan = propose_matches([Path("Alpha - 05.mkv")], [Path("Zebra Crossing - 05.srt")])
+    assert not plan.matched
+
+
+def test_nearby_subtitles_are_only_the_videos_own(media_tree: Tree) -> None:
+    folder = media_tree(
+        [
+            "Show.S01E01.mkv",
+            "Show.S01E02.mkv",
+            "Show.S01E01.en.srt",
+            "Show.S01E01.en.synced.srt",
+            "Show.S01E02.en.srt",
+            "Subs/Show.S01E01/3_French.srt",
+            "Subs/Show.S01E02/3_French.srt",
+            "Another Film/Show.S01E01.de.srt",
+        ]
+    )
+    found = nearby_subtitles(folder / "Show.S01E01.mkv")
+    assert {path.relative_to(folder).as_posix() for path in found} == {
+        "Show.S01E01.en.srt",
+        "Subs/Show.S01E01/3_French.srt",
+    }

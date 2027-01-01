@@ -885,6 +885,104 @@ def test_dropping_unusable_files_explains_itself(
     assert shown and "subtitle" in shown[0]
 
 
+def test_a_video_dropped_with_a_subtitle_folder_keeps_both(
+    qtbot, media_tree, window: MainWindow, monkeypatch
+) -> None:
+    video = media_tree(["Show.S01E01.mkv"]) / "Show.S01E01.mkv"
+    folder = media_tree(["weird.srt", "odd.es.srt"], subfolder="subs")
+    added: list[AddJobDialog] = []
+    reviewed: list[BatchMatchDialog] = []
+    monkeypatch.setattr(window, "_run_add_job_dialog", added.append)
+    monkeypatch.setattr(window, "_run_match_dialog", reviewed.append)
+    window._handle_dropped_paths([folder, video, folder / "weird.srt"])
+    qtbot.addWidget(added[0])
+    assert added[0].reference.text() == str(video)
+    assert sorted(path.name for path in added[0].subtitles.paths()) == [
+        "odd.es.srt",
+        "weird.srt",
+    ]
+
+    # A whole season's subtitles go through the matcher instead.
+    media_tree(["Show.S01E01.en.srt", "Show.S01E02.en.srt"], subfolder="subs")
+    window._handle_dropped_paths([folder, video])
+    qtbot.addWidget(reviewed[0])
+    assert [job.subtitle_path.name for job in reviewed[0].jobs()] == [
+        "Show.S01E01.en.srt"
+    ]
+
+
+def test_dropped_folders_are_all_used(
+    qtbot, media_tree, window: MainWindow, monkeypatch
+) -> None:
+    videos = media_tree(["Show.S01E01.mkv", "Show.S01E02.mkv"], subfolder="videos")
+    english = media_tree(["Show.S01E01.en.srt"], subfolder="english")
+    spanish = media_tree(["Show.S01E02.es.srt"], subfolder="spanish")
+    reviewed: list[BatchMatchDialog] = []
+    monkeypatch.setattr(window, "_run_match_dialog", reviewed.append)
+    window._handle_dropped_paths([english, videos, spanish])
+    window._handle_dropped_paths([english, videos])
+    for dialog in reviewed:
+        qtbot.addWidget(dialog)
+    assert [job.language for job in reviewed[0].jobs()] == ["en", "es"]
+    # The video folder is recognised whichever order the two arrive in.
+    assert reviewed[1].video_folder.text() == str(videos)
+    assert reviewed[1].subtitle_folder.text() == str(english)
+    assert len(reviewed[1].jobs()) == 1
+
+
+def test_add_job_offers_subtitles_near_the_video(qtbot, media_tree) -> None:
+    folder = media_tree(["Show.mkv", "Show.en.srt", "Subs/2_French.srt"])
+    dialog = AddJobDialog(SyncOptions())
+    qtbot.addWidget(dialog)
+    dialog.reference.set_text(str(folder / "Show.mkv"))
+    qtbot.waitUntil(lambda: not dialog.suggest.isHidden())
+    assert "Add 2 matching subtitles" in dialog.suggest.text()
+    # Only offered: nothing is added until it is clicked.
+    assert dialog.subtitles.paths() == []
+    dialog.suggest.click()
+    assert {path.name for path in dialog.subtitles.paths()} == {
+        "Show.en.srt",
+        "2_French.srt",
+    }
+    assert dialog.suggest.isHidden()
+    # A late answer about a previous video is ignored.
+    dialog._show_nearby("elsewhere.mkv", [folder / "late.srt"])
+    assert dialog.suggest.isHidden()
+
+
+def test_subtitles_can_be_dropped_on_a_match_row(
+    qtbot, media_tree, window: MainWindow
+) -> None:
+    folder = media_tree(["Alpha.mkv", "Beta.mkv", "q1.srt", "q2.srt", "notes.txt"])
+    dialog = window._build_match_dialog()
+    qtbot.addWidget(dialog)
+    dialog.load_files([folder / "Alpha.mkv", folder / "Beta.mkv"], [])
+    dialog.show()
+
+    def drop(row: int, *names: str) -> bool:
+        mime = QMimeData()
+        mime.setUrls([QUrl.fromLocalFile(str(folder / name)) for name in names])
+        y = dialog.table.rowViewportPosition(row) + 3 if row >= 0 else 400
+        event = QDropEvent(
+            QPointF(5, y),
+            Qt.DropAction.CopyAction,
+            mime,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        event.ignore()
+        dialog.table.dropEvent(event)
+        return event.isAccepted()
+
+    assert drop(1, "q1.srt", "q2.srt", "notes.txt")
+    assert [(j.reference_path.name, j.subtitle_path.name) for j in dialog.jobs()] == [
+        ("Beta.mkv", "q1.srt"),
+        ("Beta.mkv", "q2.srt"),
+    ]
+    assert not drop(0, "notes.txt")
+    assert dialog.table.rowCount() == 3
+
+
 def test_files_can_be_dropped_on_add_job(qtbot, media_tree) -> None:
     folder = media_tree(["Show.S01E01.mkv", "a.srt", "Show.S01E02.srt", "notes.txt"])
     dialog = AddJobDialog(SyncOptions())

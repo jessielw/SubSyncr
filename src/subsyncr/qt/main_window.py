@@ -57,10 +57,16 @@ from subsyncr.core.config import (
 from subsyncr.core.embedded import IMAGE_CODECS, PGS_CODEC, Track
 from subsyncr.core.engine import can_choose_reference, first_capable
 from subsyncr.core.engines import EngineId
+from subsyncr.core.matcher import extract_identifier, identifier_conflict
 from subsyncr.core.models import JobStatus, ReferenceTrack, SyncJob
 from subsyncr.core.planner import rerun_jobs
 from subsyncr.core.queue import QueueCounts, SyncQueue
-from subsyncr.core.scanner import MEDIA_EXTENSIONS, SUBTITLE_EXTENSIONS, needs_ffmpeg
+from subsyncr.core.scanner import (
+    MEDIA_EXTENSIONS,
+    SUBTITLE_EXTENSIONS,
+    needs_ffmpeg,
+    scan_folder,
+)
 from subsyncr.core.speech_cache import SpeechCache
 from subsyncr.core.store import JobStore
 from subsyncr.qt import recent
@@ -755,16 +761,52 @@ class MainWindow(QMainWindow):
     def _handle_dropped_paths(self, paths: list[Path]) -> None:
         folders = [path for path in paths if path.is_dir()]
         files = [path for path in paths if path.is_file()]
-        if folders:
-            self._match_folders(
-                video_folder=str(folders[0]),
-                subtitle_folder=str(folders[1]) if len(folders) > 1 else "",
-            )
+        if len(folders) == 1 and not files:
+            self._match_folders(video_folder=str(folders[0]))
+        elif folders:
+            self._match_dropped_mix(folders, files)
         elif files:
             self._match_dropped_files(files)
 
-    def _match_dropped_files(self, files: list[Path]) -> None:
-        """Review an explicit set of dropped files rather than a folder scan."""
+    def _match_dropped_mix(self, folders: list[Path], files: list[Path]) -> None:
+        """Treat several folders, or folders and files, as one set of files."""
+        recursive = self.config.recursive_scan
+        suffix = self.config.output_suffix
+
+        def work() -> list[list[Path]]:
+            return [
+                scan_folder(
+                    folder,
+                    MEDIA_EXTENSIONS | SUBTITLE_EXTENSIONS,
+                    recursive=recursive,
+                    output_suffix=suffix,
+                )
+                for folder in folders
+            ]
+
+        contents = run_off_thread(work)
+        holds_media = [
+            any(path.suffix.casefold() in MEDIA_EXTENSIONS for path in found)
+            for found in contents
+        ]
+        if not files and len(folders) == 2 and sum(holds_media) == 1:
+            # A plain video folder and subtitle folder, in whichever order the
+            # file manager listed them, can stay a folder scan.
+            video, subtitle = folders if holds_media[0] else reversed(folders)
+            self._match_folders(video_folder=str(video), subtitle_folder=str(subtitle))
+            return
+        # Overlapping folders, or a file from one of them, must not count twice.
+        gathered = dict.fromkeys(files)
+        for found in contents:
+            gathered.update(dict.fromkeys(found))
+        self._match_dropped_files(list(gathered), chosen=False)
+
+    def _match_dropped_files(self, files: list[Path], *, chosen: bool = True) -> None:
+        """Review an explicit set of dropped files rather than a folder scan.
+
+        ``chosen`` is False when folders supplied some of them, so nobody has
+        vouched for every file belonging with the others.
+        """
         media = [path for path in files if path.suffix.casefold() in MEDIA_EXTENSIONS]
         subtitles = [
             path for path in files if path.suffix.casefold() in SUBTITLE_EXTENSIONS
@@ -774,7 +816,19 @@ class MainWindow(QMainWindow):
                 self, "Drop files", "Drop video or subtitle files to sync them."
             )
             return
-        if len(media) <= 1:
+        # One video dropped with a season's subtitles needs the matcher to find
+        # the episode.
+        mixed = (
+            not chosen
+            and bool(media)
+            and any(
+                identifier_conflict(
+                    extract_identifier(media[0].stem), extract_identifier(path.stem)
+                )
+                for path in subtitles
+            )
+        )
+        if len(media) <= 1 and not mixed:
             # At most one possible reference, so there is nothing to match by
             # name: whatever was dropped belongs together.
             self._run_add_job_dialog(

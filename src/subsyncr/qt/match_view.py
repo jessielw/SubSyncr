@@ -10,8 +10,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, Qt, Slot
-from PySide6.QtGui import QBrush
+from PySide6.QtCore import QEvent, Qt, Signal, Slot
+from PySide6.QtGui import QBrush, QDragEnterEvent, QDragMoveEvent, QDropEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -53,7 +53,12 @@ from subsyncr.core.matcher import (
 from subsyncr.core.models import MatchMethod, ReferenceTrack, SyncJob, SyncOptions
 from subsyncr.core.planner import build_job, group_key_for
 from subsyncr.core.reference import TrackProbe
-from subsyncr.core.scanner import needs_ffmpeg, scan_references, scan_subtitles
+from subsyncr.core.scanner import (
+    SUBTITLE_EXTENSIONS,
+    needs_ffmpeg,
+    scan_references,
+    scan_subtitles,
+)
 from subsyncr.qt import recent
 from subsyncr.qt.icons import Icon
 from subsyncr.qt.palette import ambiguous_color, unmatched_color
@@ -65,6 +70,7 @@ from subsyncr.qt.widgets import (
     EngineCombo,
     PathField,
     enable_row_stripes,
+    local_paths,
     run_off_thread,
 )
 
@@ -103,6 +109,49 @@ class _Row:
         return self.method is MatchMethod.CONFLICT or any(
             "runner-up" in reason for reason in self.reasons
         )
+
+
+class _ReviewTable(QTableWidget):
+    """A table whose rows accept dropped subtitle files."""
+
+    subtitles_dropped = Signal(int, object)
+
+    def __init__(self, columns: int, parent: QWidget) -> None:
+        super().__init__(0, columns, parent)
+        self.setAcceptDrops(True)
+        self.viewport().setAcceptDrops(True)
+
+    @staticmethod
+    def _subtitles(event: QDropEvent) -> list[Path]:
+        return [
+            path
+            for path in local_paths(event.mimeData())
+            if path.suffix.casefold() in SUBTITLE_EXTENSIONS
+        ]
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if self._subtitles(event):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event: QDragMoveEvent) -> None:
+        row = self.rowAt(event.position().toPoint().y())
+        if row < 0 or not self._subtitles(event):
+            event.ignore()
+            return
+        # Selecting the row shows which video the files will land on.
+        self.selectRow(row)
+        event.acceptProposedAction()
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        row = self.rowAt(event.position().toPoint().y())
+        subtitles = self._subtitles(event)
+        if row < 0 or not subtitles:
+            event.ignore()
+            return
+        event.acceptProposedAction()
+        self.subtitles_dropped.emit(row, subtitles)
 
 
 class AssignDialog(QDialog):
@@ -239,7 +288,8 @@ class BatchMatchDialog(QDialog):
         scan_row.addWidget(scan_button)
         source_layout.addLayout(scan_row)
 
-        self.table = QTableWidget(0, 8, self)
+        self.table = _ReviewTable(8, self)
+        self.table.subtitles_dropped.connect(self._pair_dropped)
         self.table.setHorizontalHeaderLabels(
             (
                 "Queue",
@@ -272,7 +322,8 @@ class BatchMatchDialog(QDialog):
         self._choose_button = QPushButton("Choose subtitles...", self)
         self._choose_button.clicked.connect(self._choose_for_current)
         self._choose_button.setToolTip(
-            "Browse for one or more subtitles for the selected video"
+            "Browse for one or more subtitles for the selected video. You can "
+            "also drop files onto its row."
         )
         self._assign_button = QPushButton("Assign unmatched...", self)
         self._assign_button.setToolTip(
@@ -613,6 +664,11 @@ class BatchMatchDialog(QDialog):
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self._pair(index, dialog.chosen(), replace=False)
         dialog.deleteLater()
+
+    @Slot(int, object)
+    def _pair_dropped(self, index: int, subtitles: list[Path]) -> None:
+        recent.remember(subtitles[0])
+        self._pair(index, subtitles, replace=False)
 
     def _pair(self, index: int, chosen: list[Path], *, replace: bool) -> None:
         """Give a row's video these subtitles, adding a row for each extra one.

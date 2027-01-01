@@ -37,6 +37,22 @@ _IDENTIFIER_PATTERNS = (
         r"(?i)\bseason[ ._-]*(?P<season>\d{1,3})"
         r"[ ._-]*episode[ ._-]*(?P<episode>\d{1,4})\b"
     ),
+    # "Show S2 - 05", the usual fansub form for later seasons.
+    re.compile(
+        r"(?i)(?<![^\W_])s(?P<season>\d{1,2})[ ._]+-[ ._]+"
+        r"(?P<episode>\d{2,4})(?:v\d)?(?=$|[ _\[(]|\.(?!\d))"
+    ),
+)
+# An episode with no season: "Show - 05", "Show - 05v2 [1080p]", "Show Ep 5".
+# The dash form needs its separators and rejects years, so "Film-2" and
+# "Film - 2012" are left alone.
+_EPISODE_PATTERNS = (
+    re.compile(
+        r"(?i)[ ._]-[ ._]+(?!(?:19|20)\d{2}(?!\d))"
+        r"(?P<episode>\d{2,4})(?:v\d)?(?=$|[ _\[(]|\.(?!\d))"
+    ),
+    re.compile(r"(?i)(?<![^\W_])(?:episode|ep)[ ._-]*(?P<episode>\d{1,4})(?!\d)"),
+    re.compile(r"(?i)(?<![^\W_])e(?P<episode>\d{2,4})(?![^\W_])"),
 )
 _DATE_PATTERN = re.compile(
     r"(?<!\d)(?P<year>19\d{2}|20\d{2})[ ._-]"
@@ -68,6 +84,9 @@ def extract_identifier(text: str) -> str | None:
         return (
             f"d{int(match['year']):04d}{int(match['month']):02d}{int(match['day']):02d}"
         )
+    for pattern in _EPISODE_PATTERNS:
+        if match := pattern.search(normalized):
+            return f"e{int(match['episode'])}"
     return None
 
 
@@ -81,18 +100,32 @@ def normalize_name(text: str) -> str:
 
 
 def identifier_conflict(video: str | None, subtitle: str | None) -> bool:
-    """Whether two identifiers of the same kind name different episodes."""
-    return bool(video and subtitle and video[0] == subtitle[0] and video != subtitle)
+    """Whether two identifiers that can be compared name different episodes."""
+    if not video or not subtitle:
+        return False
+    if {video[0], subtitle[0]} == {"s", "e"}:
+        # Without a season, "05" can only be held against season one: a later
+        # season may be numbered from the start of the show.
+        video, subtitle = video.removeprefix("s1"), subtitle.removeprefix("s1")
+    return video[0] == subtitle[0] and video != subtitle
 
 
 def _title(text: str) -> str:
     """The show name ahead of an episode identifier, without its year."""
     normalized = unicodedata.normalize("NFKC", text)
-    for pattern in (*_IDENTIFIER_PATTERNS, _DATE_PATTERN):
+    # Fansubs lead with the group: "[Group] Show - 05".
+    normalized = re.sub(r"^\s*\[[^\]]*\]", "", normalized)
+    for pattern in (*_IDENTIFIER_PATTERNS, _DATE_PATTERN, *_EPISODE_PATTERNS):
         if match := pattern.search(normalized):
             normalized = normalized[: match.start()]
             break
     return normalize_name(_YEAR_PATTERN.sub(" ", normalize_name(normalized)))
+
+
+def _same_show(video: str, subtitle: str) -> bool:
+    """Whether the titles ahead of two episode numbers agree."""
+    left, right = _title(video), _title(subtitle)
+    return bool(left) and (not right or fuzz.ratio(left, right) >= DEFAULT_THRESHOLD)
 
 
 def _similarity(left: str, right: str) -> float:
@@ -163,6 +196,19 @@ def build_subtitle_groups(subtitles: Iterable[Path]) -> list[SubtitleGroup]:
             groups[key] = group
         group.entries.append((path, tags))
     return [groups[key] for key in sorted(groups)]
+
+
+def _unrelated_numbering(video: Path, group: SubtitleGroup) -> bool:
+    """Whether a bare episode number is all that two names have in common.
+
+    "Alpha - 05" and "Zebra - 05" score as similar on the strength of the "05".
+    """
+    if not (group.identifier or "").startswith("e"):
+        return False
+    left, right = _title(video.stem), _title(group.sample.stem)
+    return bool(left and right) and (
+        fuzz.token_set_ratio(left, right) < DEFAULT_THRESHOLD
+    )
 
 
 def _unique_by[T](
@@ -258,6 +304,13 @@ def propose_matches(
             group = group_map[key]
             if identifier_conflict(identifiers[video], group.identifier):
                 continue
+            if (
+                method is MatchMethod.IDENTIFIER
+                and key.startswith("e")
+                and not _same_show(video.stem, group.sample.stem)
+            ):
+                # A bare number is too weak to pair two differently named shows.
+                continue
             claimed_videos.add(video)
             claimed_groups.add(group.key)
             results[video] = _results_for(video, group, method, 100.0, (reason(key),))
@@ -324,6 +377,8 @@ def propose_matches(
     for video in free_videos:
         left = normalize_name(video.stem)
         for group in free_groups:
+            if _unrelated_numbering(video, group):
+                continue
             score = _similarity(left, group.key)
             if identifier_conflict(identifiers[video], group.identifier):
                 if score >= threshold:
@@ -358,7 +413,6 @@ def propose_matches(
     # Languages often come from different release groups, so one episode can own
     # several differently named groups. The show still has to agree.
     for identifier, video in _unique_by(ordered_videos, identifiers.get).items():
-        title = _title(video.stem)
         siblings = [
             group
             for group in groups
@@ -366,8 +420,7 @@ def propose_matches(
         ]
         siblings.sort(key=lambda group: -_similarity(video.stem, group.key))
         for group in siblings:
-            other = _title(group.sample.stem)
-            if title and (not other or fuzz.ratio(title, other) >= DEFAULT_THRESHOLD):
+            if _same_show(video.stem, group.sample.stem):
                 attach(
                     video,
                     group.entries,
