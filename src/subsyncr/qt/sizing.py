@@ -10,10 +10,11 @@ from __future__ import annotations
 # Default sizes, as (width, height).
 SIZE_MAIN_WINDOW = (1240, 760)
 SIZE_MAIN_MINIMUM = (960, 600)
-SIZE_ADD_JOB = (660, 300)
+SIZE_ADD_JOB = (660, 400)
 SIZE_SETTINGS = (720, 560)
 SIZE_HISTORY = (960, 560)
 SIZE_MATCH = (1080, 640)
+SIZE_ASSIGN = (620, 420)
 
 # One step of the spacing scale, in pixels. Fusion's own default is 6, which
 # reads as cramped once a dialog carries more than a couple of rows.
@@ -30,3 +31,6 @@ SPLITTER_HANDLE = 12
 
 #: The engine fallback list is a picker, not a document; it should not grow.
 FALLBACK_LIST_HEIGHT = 110
+
+#: Add job's subtitle list: about five rows, then it scrolls.
+SUBTITLE_LIST_HEIGHT = 110

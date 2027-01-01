@@ -1,10 +1,11 @@
-"""Single-job dialog, for the one-off pairing that does not need a folder scan."""
+"""Pair one reference with subtitles chosen by hand, without a folder scan."""
 
 from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Slot
+from PySide6.QtCore import QSignalBlocker, Qt, Slot
+from PySide6.QtGui import QDragEnterEvent, QDropEvent
 from PySide6.QtWidgets import (
     QCheckBox,
     QDialog,
@@ -24,12 +25,29 @@ from subsyncr.core.engine import (
 )
 from subsyncr.core.engines import EngineId
 from subsyncr.core.ffmpeg import probe
-from subsyncr.core.language import parse_subtitle_tags
-from subsyncr.core.models import SyncJob, SyncOptions, default_output_for
+from subsyncr.core.matcher import extract_identifier, identifier_conflict
+from subsyncr.core.models import (
+    SyncJob,
+    SyncOptions,
+    default_output_for,
+    resolve_output,
+)
+from subsyncr.core.output import PathIdentities
 from subsyncr.core.planner import build_job
-from subsyncr.core.scanner import SUBTITLE_REFERENCE_EXTENSIONS
+from subsyncr.core.scanner import (
+    MEDIA_EXTENSIONS,
+    SUBTITLE_EXTENSIONS,
+    SUBTITLE_REFERENCE_EXTENSIONS,
+)
+from subsyncr.qt import recent
 from subsyncr.qt.sizing import SIZE_ADD_JOB, SPACING
-from subsyncr.qt.widgets import MEDIA_FILTER, SUBTITLE_FILTER, EngineCombo, PathField
+from subsyncr.qt.widgets import (
+    MEDIA_FILTER,
+    EngineCombo,
+    PathField,
+    SubtitleList,
+    local_paths,
+)
 
 # The .sub format is read but never written back: resolve_output redirects it,
 # whichever engine runs.
@@ -62,23 +80,19 @@ class AddJobDialog(QDialog):
         self.reference = PathField(
             file_filter=MEDIA_FILTER,
             caption="Select the reference",
-            on_change=self._validate,
+            on_change=self._files_changed,
             parent=self,
         )
-        self.subtitle = PathField(
-            file_filter=SUBTITLE_FILTER,
-            caption="Select the subtitle",
-            on_change=self._subtitle_changed,
-            parent=self,
-        )
+        self.subtitles = SubtitleList(on_change=self._files_changed, parent=self)
         self.output = QLineEdit(self)
         self.output.textEdited.connect(self._mark_output_edited)
         self.output.textChanged.connect(self._validate)
         self.overwrite = QCheckBox("Write over the input subtitle", self)
-        self.overwrite.toggled.connect(self._overwrite_toggled)
+        self.overwrite.setChecked(options.files.overwrite_input)
+        self.overwrite.toggled.connect(self._validate)
         self.backup = QCheckBox("Keep a .bak copy of the original", self)
         self.backup.setChecked(options.files.backup_before_overwrite)
-        self.backup.setEnabled(False)
+        self.backup.setEnabled(self.overwrite.isChecked())
         self.overwrite.toggled.connect(self.backup.setEnabled)
         self.replace = QCheckBox("Allow replacing an existing output", self)
         self.replace.setChecked(options.files.replace_output)
@@ -103,9 +117,15 @@ class AddJobDialog(QDialog):
         buttons.rejected.connect(self.reject)
         self._ok = buttons.button(QDialogButtonBox.StandardButton.Ok)
 
+        # A line edit would paste a dropped file in as a URL; refusing the drop
+        # there lets it reach the dialog, which knows what to do with it.
+        self.reference.edit.setAcceptDrops(False)
+        self.output.setAcceptDrops(False)
+        self.setAcceptDrops(True)
+
         form = QFormLayout()
         form.addRow("Reference", self.reference)
-        form.addRow("Subtitle", self.subtitle)
+        form.addRow("Subtitles", self.subtitles)
         form.addRow("Engine", self.engine)
         form.addRow("Output", self.output)
         form.addRow("", self.overwrite)
@@ -121,25 +141,57 @@ class AddJobDialog(QDialog):
         layout.addWidget(buttons)
         self._validate()
 
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        files = [path for path in local_paths(event.mimeData()) if path.is_file()]
+        media = [path for path in files if path.suffix.casefold() in MEDIA_EXTENSIONS]
+        subtitles = [
+            path for path in files if path.suffix.casefold() in SUBTITLE_EXTENSIONS
+        ]
+        if not media and not subtitles:
+            return
+        event.acceptProposedAction()
+        recent.remember(files[0])
+        if media:
+            self.reference.set_text(str(media[0]))
+        self.subtitles.add_paths(subtitles)
+
     @Slot()
     def _mark_output_edited(self) -> None:
         self._output_edited = True
 
     @Slot()
-    def _subtitle_changed(self) -> None:
-        # Keep the suggested output in step with the subtitle until the user
+    def _files_changed(self) -> None:
+        subtitles = self.subtitles.paths()
+        if len(subtitles) > 1:
+            # One name cannot serve several files, so a typed one is dropped.
+            self._output_edited = False
+        # Keep the suggested output in step with the files until the user
         # takes it over.
-        if not self._output_edited and self.subtitle.text():
-            suggested = default_output_for(
-                Path(self.subtitle.text()), self._output_suffix
+        if not self._output_edited:
+            suggested = (
+                str(self._suggested_output(subtitles[0])) if len(subtitles) == 1 else ""
             )
-            self.output.setText(str(suggested))
+            # _validate runs below; the text change need not run it as well.
+            with QSignalBlocker(self.output):
+                self.output.setText(suggested)
+        self.output.setPlaceholderText(
+            "Named automatically for each subtitle" if len(subtitles) > 1 else ""
+        )
         self._validate()
 
-    @Slot(bool)
-    def _overwrite_toggled(self, checked: bool) -> None:
-        self.output.setEnabled(not checked)
-        self._validate()
+    def _suggested_output(self, subtitle: Path) -> Path:
+        if not self.reference.text():
+            return default_output_for(subtitle, self._output_suffix)
+        # With overwriting on, this is the name unticking it would use.
+        files = self._options.copy().files
+        files.overwrite_input = False
+        return resolve_output(
+            Path(self.reference.text()), subtitle, files, self._output_suffix
+        )
 
     def _options_for_engine(self) -> SyncOptions:
         return self._options.with_engine(self.engine.engine())
@@ -154,7 +206,10 @@ class AddJobDialog(QDialog):
     @Slot()
     def _validate(self) -> None:
         reference = Path(self.reference.text()) if self.reference.text() else None
-        subtitle = Path(self.subtitle.text()) if self.subtitle.text() else None
+        subtitles = self.subtitles.paths()
+        several = len(subtitles) > 1
+        overwrite = self.overwrite.isChecked()
+        self.output.setEnabled(not overwrite and not several)
         self.fast_mode.setEnabled(
             self._fast_mode_available()
             and (
@@ -163,45 +218,101 @@ class AddJobDialog(QDialog):
             )
         )
         problems: list[str] = []
-        # Advice, not obstacles: the job still runs.
+        # Advice, not obstacles: the jobs still run.
         notes: list[str] = []
         if reference is None or not reference.is_file():
             problems.append("Choose an existing reference file.")
-        if subtitle is None or not subtitle.is_file():
-            problems.append("Choose an existing subtitle file.")
-        if not self.overwrite.isChecked() and not self.output.text().strip():
+        if not subtitles:
+            problems.append("Choose at least one subtitle.")
+        missing = [
+            f"Subtitle file is missing: {path}."
+            for path in subtitles
+            if not path.is_file()
+        ]
+        problems += self._shortened(missing)
+        if len(subtitles) == 1 and not overwrite and not self.output.text().strip():
             problems.append("Choose an output path.")
-        if subtitle is not None and subtitle.suffix.casefold() == ".sub":
-            # It just lands as .srt.
+        if any(path.suffix.casefold() == ".sub" for path in subtitles):
+            # They just land as .srt.
             notes.append(_SUB_FORMAT_NOTE)
-        if not problems and reference is not None and subtitle is not None:
-            candidate = SyncJob(
-                reference_path=reference,
-                subtitle_path=subtitle,
-                output_path=Path(self.output.text().strip()),
-                options=self._options_for_engine(),
-            )
-            candidate.options.files.overwrite_input = self.overwrite.isChecked()
-            candidate.options.files.replace_output = self.replace.isChecked()
-            engine = first_capable(candidate)
-            if notice := routing_notice(candidate):
-                target = problems if engine is None else notes
-                target.append(notice)
-            if problem := existing_output_problem(candidate):
+        if reference is not None:
+            jobs = self.jobs()
+            self.subtitles.set_outputs(job.effective_output for job in jobs)
+            if not problems:
+                found, advice = self._review(jobs)
+                problems += self._shortened(found)
+                notes += advice
+        self.hint.setText(" ".join(problems + notes))
+        self._ok.setText(f"Queue {len(subtitles)} jobs" if several else "OK")
+        self._ok.setEnabled(not problems)
+
+    @staticmethod
+    def _shortened(problems: list[str]) -> list[str]:
+        """The first problem and a count, so a long list cannot flood the hint."""
+        if len(problems) < 2:
+            return problems
+        return [f"{problems[0]} (and {len(problems) - 1} more)"]
+
+    @staticmethod
+    def _review(jobs: list[SyncJob]) -> tuple[list[str], list[str]]:
+        """What stops these jobs, at most one reason each, and what is worth noting."""
+        several = len(jobs) > 1
+        problems: list[str] = []
+        # Keyed by text: what holds for every subtitle is said once.
+        notes: dict[str, None] = {}
+        identities = PathIdentities()
+        for job in jobs:
+            expected = extract_identifier(job.reference_path.stem)
+            actual = extract_identifier(job.subtitle_path.stem)
+            if identifier_conflict(expected, actual):
+                notes[
+                    f"Check {job.subtitle_path.name}: it looks like a different "
+                    "episode or date."
+                ] = None
+            engine = first_capable(job)
+            notice = routing_notice(job)
+            if engine is None:
                 problems.append(
-                    f"{problem}. Choose another output or allow replacing it."
+                    f"{job.subtitle_path.name}: {notice}" if several else notice
                 )
-            if engine is not None and requires_ffmpeg(candidate, engine):
-                tools = probe(candidate.options.environment.ffmpeg_path)
+                continue
+            if notice:
+                notes[notice] = None
+            if requires_ffmpeg(job, engine):
+                tools = probe(job.options.environment.ffmpeg_path)
                 if not tools.ready:
-                    notes.append(f"{tools.message}. Set the FFmpeg folder in Settings.")
+                    notes[f"{tools.message}. Set the FFmpeg folder in Settings."] = None
                 elif not tools.has_ffprobe:
-                    notes.append(
+                    notes[
                         "ffprobe is missing. Track detection and progress "
                         "may be limited."
-                    )
-        self.hint.setText(" ".join(problems + notes))
-        self._ok.setEnabled(not problems)
+                    ] = None
+            output = job.effective_output
+            if problem := existing_output_problem(job):
+                remedy = (
+                    "Remove that subtitle or allow replacing it."
+                    if several
+                    else "Choose another output or allow replacing it."
+                )
+                problems.append(f"{problem}. {remedy}")
+            elif identities.same(output, job.reference_path):
+                problems.append(f"Output would overwrite the reference: {output}.")
+            elif not job.options.files.overwrite_input and identities.same(
+                output, job.subtitle_path
+            ):
+                problems.append(f"Output is the input subtitle: {output}.")
+            elif any(
+                identities.same(output, path)
+                for other in jobs
+                if other is not job
+                for path in (other.effective_output, other.subtitle_path)
+            ):
+                problems.append(
+                    f"{job.subtitle_path.name} would write to a file another "
+                    f"selected subtitle uses: {output}. Remove one, or queue it "
+                    "separately with its own output name."
+                )
+        return problems, list(notes)
 
     @Slot()
     def _accept_job(self) -> None:
@@ -209,22 +320,21 @@ class AddJobDialog(QDialog):
         if self._ok.isEnabled():
             self.accept()
 
-    def job(self) -> SyncJob:
+    def jobs(self) -> list[SyncJob]:
+        """One job per subtitle, all against the same reference."""
         reference = Path(self.reference.text())
-        subtitle = Path(self.subtitle.text())
-        job = build_job(
-            reference,
-            subtitle,
-            self._options_for_engine(),
-            output_suffix=self._output_suffix,
-            language=parse_subtitle_tags(subtitle).label or None,
-        )
-        if self.output.text().strip():
-            job.output_path = Path(self.output.text().strip())
-        job.options.files.overwrite_input = self.overwrite.isChecked()
-        job.options.files.backup_before_overwrite = self.backup.isChecked()
-        job.options.files.replace_output = self.replace.isChecked()
-        job.options.ffsubsync.multi_segment_sync = (
+        options = self._options_for_engine()
+        options.files.overwrite_input = self.overwrite.isChecked()
+        options.files.backup_before_overwrite = self.backup.isChecked()
+        options.files.replace_output = self.replace.isChecked()
+        options.ffsubsync.multi_segment_sync = (
             self.fast_mode.isEnabled() and self.fast_mode.isChecked()
         )
-        return job
+        jobs = [
+            build_job(reference, subtitle, options, output_suffix=self._output_suffix)
+            for subtitle in self.subtitles.paths()
+        ]
+        typed = self.output.text().strip()
+        if len(jobs) == 1 and typed and not options.files.overwrite_input:
+            jobs[0].output_path = Path(typed)
+        return jobs

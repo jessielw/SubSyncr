@@ -8,10 +8,11 @@ line was duplicated verbatim between the main window and the settings dialog.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
+from pathlib import Path
 import threading
 
-from PySide6.QtCore import QEventLoop, QObject, QSize, Qt, Signal, Slot
-from PySide6.QtGui import QPalette
+from PySide6.QtCore import QEventLoop, QMimeData, QObject, QSize, Qt, Signal, Slot
+from PySide6.QtGui import QKeySequence, QPalette, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -20,7 +21,11 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QPushButton,
     QToolButton,
+    QVBoxLayout,
     QWidget,
 )
 
@@ -36,7 +41,7 @@ from subsyncr.core.scanner import (
 from subsyncr.qt import recent
 from subsyncr.qt.icons import Icon
 from subsyncr.qt.palette import alternate_base, ok_color, warn_color
-from subsyncr.qt.sizing import INLINE_ICON_SIZE
+from subsyncr.qt.sizing import INLINE_ICON_SIZE, SUBTITLE_LIST_HEIGHT
 from subsyncr.qt.theme import ThemeManager
 
 ALL_FILES = "All files (*)"
@@ -80,6 +85,11 @@ def run_off_thread[T](work: Callable[[], T]) -> T:
     if "error" in outcome:
         raise outcome["error"]  # type: ignore[misc]
     return outcome["value"]  # type: ignore[return-value]
+
+
+def local_paths(mime: QMimeData) -> list[Path]:
+    """The files and folders on this machine that a drag carries."""
+    return [Path(url.toLocalFile()) for url in mime.urls() if url.isLocalFile()]
 
 
 def _patterns(suffixes: Iterable[str]) -> str:
@@ -163,6 +173,99 @@ class PathField(QWidget):
             self.set_text(selected)
             if self._remember:
                 recent.remember(selected)
+
+
+class SubtitleList(QWidget):
+    """Any number of subtitle files, gathered over one or more browses."""
+
+    def __init__(
+        self,
+        *,
+        on_change: Callable[[], None] | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._on_change = on_change
+        self._paths: list[Path] = []
+        self.list = QListWidget(self)
+        self.list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.list.setFixedHeight(SUBTITLE_LIST_HEIGHT)
+        self.list.itemSelectionChanged.connect(self._update_remove)
+        self.add_button = QPushButton("Add...", self)
+        self.add_button.setToolTip("Choose one or more subtitles")
+        self.add_button.clicked.connect(self._browse)
+        self.remove_button = QPushButton("Remove", self)
+        self.remove_button.setToolTip("Take the selected subtitles off the list")
+        self.remove_button.setEnabled(False)
+        self.remove_button.clicked.connect(self.remove_selected)
+        QShortcut(
+            QKeySequence(QKeySequence.StandardKey.Delete),
+            self.list,
+            self.remove_selected,
+            context=Qt.ShortcutContext.WidgetShortcut,
+        )
+        buttons = QVBoxLayout()
+        buttons.setSpacing(4)
+        buttons.addWidget(self.add_button)
+        buttons.addWidget(self.remove_button)
+        buttons.addStretch(1)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+        layout.addWidget(self.list, 1)
+        layout.addLayout(buttons)
+
+    def paths(self) -> list[Path]:
+        return list(self._paths)
+
+    def add_paths(self, paths: Iterable[Path]) -> None:
+        """Append files, skipping any already listed."""
+        # dict.fromkeys also drops repeats within the additions themselves.
+        added = [path for path in dict.fromkeys(paths) if path not in self._paths]
+        if not added:
+            return
+        for path in added:
+            self._paths.append(path)
+            item = QListWidgetItem(path.name)
+            item.setToolTip(str(path))
+            self.list.addItem(item)
+        self._changed()
+
+    def set_outputs(self, outputs: Iterable[Path]) -> None:
+        """Show in each row's tooltip where its synced file will go."""
+        for index, (path, output) in enumerate(zip(self._paths, outputs, strict=True)):
+            self.list.item(index).setToolTip(f"{path}\nOutput: {output}")
+
+    @Slot()
+    def remove_selected(self) -> None:
+        rows = sorted(
+            (index.row() for index in self.list.selectedIndexes()), reverse=True
+        )
+        if not rows:
+            return
+        for row in rows:
+            # The path goes first: taking the item moves the selection.
+            del self._paths[row]
+            self.list.takeItem(row)
+        self._changed()
+
+    def _changed(self) -> None:
+        if self._on_change is not None:
+            self._on_change()
+
+    @Slot()
+    def _update_remove(self) -> None:
+        self.remove_button.setEnabled(bool(self.list.selectedIndexes()))
+
+    @Slot()
+    def _browse(self) -> None:
+        current = str(self._paths[-1].parent) if self._paths else ""
+        selected, _ = QFileDialog.getOpenFileNames(
+            self, "Select subtitles", recent.start_for(current), SUBTITLE_FILTER
+        )
+        if selected:
+            recent.remember(selected[0])
+            self.add_paths(Path(name) for name in selected)
 
 
 class EngineCombo(QComboBox):

@@ -1,5 +1,29 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- **Add job** accepts several subtitles for one video, from any folders, and
+  queues a job for each. Files can also be dropped onto the dialog, and a
+  subtitle that looks like a different episode is pointed out.
+- **Match folders** pairs generically named subtitles such as
+  `Subs/Show.S01E01/2_English.srt` using the folder they are in.
+- **Assign unmatched** in the match review gives a video any scanned subtitles
+  that matched nothing, most similar first. **Choose subtitles** accepts several
+  files at once.
+
+### Changed
+
+- Dropping one video with any number of subtitles, or only subtitles, opens
+  **Add job** with them filled in.
+- One episode can take subtitles in different languages from different releases.
+- The command-line `match` and batch runs use the same improved pairing, so they
+  can queue subtitles that were previously left out.
+- Files named only after a language, such as `English.srt`, now show that language.
+- **Add job** uses the output location from Settings, as **Match folders** does.
+- **Add job** blocks outputs that would collide with each other or with an input.
+
 ## [0.2.0] - 2026-12-30
 
 ### Added

@@ -87,6 +87,7 @@ class OutputPolicy(StrEnum):
 class MatchMethod(StrEnum):
     IDENTIFIER = "identifier"
     EXACT = "exact"
+    FOLDER = "folder"
     FUZZY = "fuzzy"
     CONFLICT = "conflict"
     MANUAL = "manual"

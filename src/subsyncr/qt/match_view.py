@@ -6,6 +6,7 @@ had a chance to see, correct, or exclude.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -23,6 +24,8 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QListWidget,
+    QListWidgetItem,
     QMessageBox,
     QPushButton,
     QTableWidget,
@@ -41,7 +44,12 @@ from subsyncr.core.engine import (
 from subsyncr.core.engines import EngineId
 from subsyncr.core.ffmpeg import probe
 from subsyncr.core.language import parse_subtitle_tags
-from subsyncr.core.matcher import DEFAULT_THRESHOLD, MatchPlan, propose_matches
+from subsyncr.core.matcher import (
+    DEFAULT_THRESHOLD,
+    MatchPlan,
+    propose_matches,
+    rank_subtitles,
+)
 from subsyncr.core.models import MatchMethod, ReferenceTrack, SyncJob, SyncOptions
 from subsyncr.core.planner import build_job, group_key_for
 from subsyncr.core.reference import TrackProbe
@@ -50,7 +58,7 @@ from subsyncr.qt import recent
 from subsyncr.qt.icons import Icon
 from subsyncr.qt.palette import ambiguous_color, unmatched_color
 from subsyncr.qt.reference_view import ReferenceDialog, TrackReader
-from subsyncr.qt.sizing import SIZE_MATCH, SPACING
+from subsyncr.qt.sizing import SIZE_ASSIGN, SIZE_MATCH, SPACING
 from subsyncr.qt.theme import ThemeManager
 from subsyncr.qt.widgets import (
     SUBTITLE_FILTER,
@@ -97,6 +105,50 @@ class _Row:
         )
 
 
+class AssignDialog(QDialog):
+    """Pick from the scanned subtitles that no video has claimed."""
+
+    def __init__(
+        self, video: Path, subtitles: Sequence[Path], parent: QWidget | None = None
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Assign unmatched subtitles")
+        self.resize(*SIZE_ASSIGN)
+        self._paths = rank_subtitles(video, subtitles)
+        label = QLabel(f"Subtitles for {video.name}, most similar first:", self)
+        label.setTextFormat(Qt.TextFormat.PlainText)
+        label.setWordWrap(True)
+        self.list = QListWidget(self)
+        self.list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        for path in self._paths:
+            # The folder is often the only thing telling two of these apart.
+            item = QListWidgetItem(str(Path(path.parent.name) / path.name))
+            item.setToolTip(str(path))
+            self.list.addItem(item)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
+            parent=self,
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        self._ok = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        self._ok.setText("Assign")
+        self._ok.setEnabled(False)
+        self.list.itemSelectionChanged.connect(
+            lambda: self._ok.setEnabled(bool(self.list.selectedIndexes()))
+        )
+        self.list.itemDoubleClicked.connect(self.accept)
+        layout = QVBoxLayout(self)
+        layout.setSpacing(SPACING)
+        layout.addWidget(label)
+        layout.addWidget(self.list, 1)
+        layout.addWidget(buttons)
+
+    def chosen(self) -> list[Path]:
+        rows = sorted(index.row() for index in self.list.selectedIndexes())
+        return [self._paths[row] for row in rows]
+
+
 class BatchMatchDialog(QDialog):
     def __init__(
         self,
@@ -117,6 +169,7 @@ class BatchMatchDialog(QDialog):
         self._options = options
         self._output_suffix = output_suffix
         self._rows: list[_Row] = []
+        self._scanned: list[Path] = []
         self._read_tracks = read_tracks or TrackProbe().tracks
         self._references: dict[
             tuple[Path, Path], tuple[ReferenceTrack | None, str]
@@ -216,8 +269,16 @@ class BatchMatchDialog(QDialog):
         for column in (COLUMN_VIDEO, COLUMN_SUBTITLE, COLUMN_NOTES, COLUMN_TRACK):
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.Stretch)
 
-        self._choose_button = QPushButton("Choose subtitle...", self)
+        self._choose_button = QPushButton("Choose subtitles...", self)
         self._choose_button.clicked.connect(self._choose_for_current)
+        self._choose_button.setToolTip(
+            "Browse for one or more subtitles for the selected video"
+        )
+        self._assign_button = QPushButton("Assign unmatched...", self)
+        self._assign_button.setToolTip(
+            "Give the selected video scanned subtitles that matched nothing"
+        )
+        self._assign_button.clicked.connect(self._assign_unmatched)
         self._clear_button = QPushButton("Clear pairing", self)
         self._clear_button.clicked.connect(self._clear_selected)
         if self._theme is not None:
@@ -234,6 +295,7 @@ class BatchMatchDialog(QDialog):
         actions = QHBoxLayout()
         for button in (
             self._choose_button,
+            self._assign_button,
             self._clear_button,
             self._include_all_button,
             self._exclude_all_button,
@@ -295,6 +357,7 @@ class BatchMatchDialog(QDialog):
     def _update_row_actions(self) -> None:
         rows = [index for index in self._current_rows() if index < len(self._rows)]
         self._choose_button.setEnabled(len(rows) == 1)
+        self._assign_button.setEnabled(len(rows) == 1 and bool(self._unmatched()))
         self._clear_button.setEnabled(
             any(self._rows[index].subtitle is not None for index in rows)
         )
@@ -308,6 +371,7 @@ class BatchMatchDialog(QDialog):
     @Slot()
     def _invalidate_scan(self) -> None:
         self._rows.clear()
+        self._scanned.clear()
         self._references.clear()
         self._extra_note = ""
         self.table.setRowCount(0)
@@ -378,10 +442,16 @@ class BatchMatchDialog(QDialog):
             )
             for match in plan.matches
         ]
+        paired = [match.subtitle for match in plan.matches if match.subtitle]
+        self._scanned = list(dict.fromkeys((*paired, *plan.unmatched_subtitles)))
         self._populate()
-        leftover = len(plan.unmatched_subtitles)
-        self._extra_note = f", {leftover} subtitles matched nothing" if leftover else ""
+        self._extra_note = ""
         self._update_summary()
+
+    def _unmatched(self) -> list[Path]:
+        """Scanned subtitles no row uses, including any the user has cleared."""
+        used = {row.subtitle for row in self._rows}
+        return [path for path in self._scanned if path not in used]
 
     def _populate(self) -> None:
         self.table.blockSignals(True)
@@ -512,34 +582,72 @@ class BatchMatchDialog(QDialog):
             "Show all matches" if filtered else f"Review uncertain matches ({count})"
         )
 
+    def _single_row(self) -> int | None:
+        rows = self._current_rows()
+        if len(rows) == 1:
+            return rows[0]
+        QMessageBox.information(
+            self, "Choose subtitles", "Select exactly one row first."
+        )
+        return None
+
     @Slot()
     def _choose_for_current(self) -> None:
-        rows = self._current_rows()
-        if len(rows) != 1:
-            QMessageBox.information(
-                self, "Choose subtitle", "Select exactly one row first."
-            )
+        if (index := self._single_row()) is None:
             return
-        index = rows[0]
         row = self._rows[index]
         start = str(row.subtitle.parent if row.subtitle else row.video.parent)
-        selected, _ = QFileDialog.getOpenFileName(
-            self, "Choose subtitle", start, SUBTITLE_FILTER
+        selected, _ = QFileDialog.getOpenFileNames(
+            self, "Choose subtitles", start, SUBTITLE_FILTER
         )
         if not selected:
             return
-        recent.remember(selected)
-        chosen = Path(selected)
-        if row.subtitle is not None and row.subtitle != chosen:
-            self._references.pop((row.video, row.subtitle), None)
-        row.subtitle = chosen
-        row.language = parse_subtitle_tags(chosen).label or None
-        row.method = MatchMethod.MANUAL
-        row.confidence = 100.0
-        row.reasons = ("chosen by hand",)
-        row.include = True
-        self._refresh_row(index)
+        recent.remember(selected[0])
+        self._pair(index, [Path(name) for name in selected], replace=True)
+
+    @Slot()
+    def _assign_unmatched(self) -> None:
+        if (index := self._single_row()) is None:
+            return
+        dialog = AssignDialog(self._rows[index].video, self._unmatched(), self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self._pair(index, dialog.chosen(), replace=False)
+        dialog.deleteLater()
+
+    def _pair(self, index: int, chosen: list[Path], *, replace: bool) -> None:
+        """Give a row's video these subtitles, adding a row for each extra one.
+
+        ``replace`` lets the first take over the subtitle the row already has.
+        """
+        row = self._rows[index]
+        elsewhere = {
+            other.subtitle
+            for position, other in enumerate(self._rows)
+            if other.video == row.video and not (replace and position == index)
+        }
+        additions = [
+            _Row(
+                video=row.video,
+                subtitle=path,
+                language=parse_subtitle_tags(path).label or None,
+                method=MatchMethod.MANUAL,
+                confidence=100.0,
+                reasons=("chosen by hand",),
+            )
+            for path in chosen
+            if path not in elsewhere
+        ]
+        if not additions:
+            return
+        if replace or row.subtitle is None:
+            if row.subtitle is not None and row.subtitle != additions[0].subtitle:
+                self._references.pop((row.video, row.subtitle), None)
+            self._rows[index : index + 1] = additions
+        else:
+            self._rows[index + 1 : index + 1] = additions
+        self._populate()
         self._update_summary()
+        self.table.selectRow(index)
 
     @Slot()
     def _clear_selected(self) -> None:
@@ -615,6 +723,8 @@ class BatchMatchDialog(QDialog):
             parts.append(f"{ambiguous} need a second look")
         if conflicts:
             parts.append(f"{conflicts} episode or date conflicts")
+        if leftover := len(self._unmatched()):
+            parts.append(f"{leftover} subtitles matched nothing")
         engine = engines.get(self.engine.engine()).label
         if stranded:
             parts.append(f"{stranded} skipped: no engine can sync them")

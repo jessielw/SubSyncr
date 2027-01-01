@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 import contextlib
 from pathlib import Path
 import threading
@@ -81,7 +81,7 @@ from subsyncr.qt.sizing import (
 from subsyncr.qt.splitter import GripSplitter
 from subsyncr.qt.theme import ThemeManager, apply_theme
 from subsyncr.qt.timing_preview import show_timing_preview
-from subsyncr.qt.widgets import FFmpegStatusLabel, run_off_thread
+from subsyncr.qt.widgets import FFmpegStatusLabel, local_paths, run_off_thread
 
 _MAX_LOG_BLOCKS = 5000
 
@@ -738,11 +738,7 @@ class MainWindow(QMainWindow):
             event.acceptProposedAction()
 
     def dropEvent(self, event: QDropEvent) -> None:
-        paths = [
-            Path(url.toLocalFile())
-            for url in event.mimeData().urls()
-            if url.isLocalFile()
-        ]
+        paths = local_paths(event.mimeData())
         if not paths:
             return
         event.acceptProposedAction()
@@ -773,23 +769,18 @@ class MainWindow(QMainWindow):
         subtitles = [
             path for path in files if path.suffix.casefold() in SUBTITLE_EXTENSIONS
         ]
-        if len(media) == 1 and not subtitles:
-            # Exactly one half of a pair: ask for the other half directly,
-            # rather than a dead-end error.
-            self._run_add_job_dialog(self._build_add_job_dialog(reference=media[0]))
-            return
-        if not media and len(subtitles) == 1:
-            self._run_add_job_dialog(self._build_add_job_dialog(subtitle=subtitles[0]))
-            return
-        if not media:
-            # A flat pile of 2+ subtitles cannot say which of them is the
-            # known-good one, so there is nothing to guess at here.
+        if not media and not subtitles:
             QMessageBox.information(
-                self,
-                "Drop files",
-                "Drop the video files as well. To align subtitles against a "
-                "reference subtitle, use Match folders and tick "
-                "'References are subtitles, not video'.",
+                self, "Drop files", "Drop video or subtitle files to sync them."
+            )
+            return
+        if len(media) <= 1:
+            # At most one possible reference, so there is nothing to match by
+            # name: whatever was dropped belongs together.
+            self._run_add_job_dialog(
+                self._build_add_job_dialog(
+                    reference=media[0] if media else None, subtitles=subtitles
+                )
             )
             return
         dialog = self._build_match_dialog(
@@ -843,7 +834,7 @@ class MainWindow(QMainWindow):
         self._run_match_dialog(dialog)
 
     def _build_add_job_dialog(
-        self, *, reference: Path | None = None, subtitle: Path | None = None
+        self, *, reference: Path | None = None, subtitles: Sequence[Path] = ()
     ) -> AddJobDialog:
         dialog = AddJobDialog(
             self.config.sync,
@@ -853,12 +844,11 @@ class MainWindow(QMainWindow):
         )
         if reference is not None:
             dialog.reference.set_text(str(reference))
-        if subtitle is not None:
-            dialog.subtitle.set_text(str(subtitle))
+        dialog.subtitles.add_paths(subtitles)
         # Put the cursor on whichever field still needs filling in.
-        if reference is not None and subtitle is None:
-            dialog.subtitle.edit.setFocus()
-        elif subtitle is not None and reference is None:
+        if reference is not None and not subtitles:
+            dialog.subtitles.add_button.setFocus()
+        elif subtitles and reference is None:
             dialog.reference.edit.setFocus()
         return dialog
 
@@ -867,7 +857,7 @@ class MainWindow(QMainWindow):
             self._remember_batch_choices(
                 dialog.fast_mode.isChecked(), dialog.engine.engine()
             )
-            self._queue_jobs([dialog.job()], "Queued")
+            self._queue_jobs(dialog.jobs(), "Queued")
 
     @Slot()
     def _add_job(self) -> None:

@@ -1,7 +1,8 @@
 """Pair video files with subtitle files by filename.
 
-Three tiers, strictest first. Each tier only locks a pairing when it is
-*unique* on both sides, so an ambiguous key never produces a confident match.
+Tiers run strictest first: episode identifier, identical name, the folder a
+generically named subtitle sits in, then name similarity. An ambiguous key never
+produces a confident match.
 
 Unlike a naive pairing, the unit of matching is a video against a *group* of
 subtitles that differ only by language tag. One video legitimately owns
@@ -19,7 +20,7 @@ import unicodedata
 
 from rapidfuzz import fuzz
 
-from subsyncr.core.language import SubtitleTags, parse_subtitle_tags
+from subsyncr.core.language import SubtitleTags, is_generic_name, parse_subtitle_tags
 from subsyncr.core.models import MatchMethod, MatchResult
 
 DEFAULT_THRESHOLD = 75.0
@@ -51,6 +52,12 @@ _NOISE_PATTERN = re.compile(
 )
 
 
+_YEAR_PATTERN = re.compile(r"\b(?:19|20)\d{2}\b")
+
+# How far above a generically named subtitle to look for its video.
+_FOLDER_LEVELS = 3
+
+
 def extract_identifier(text: str) -> str | None:
     """A season/episode or air-date key, if the name carries one."""
     normalized = unicodedata.normalize("NFKC", text)
@@ -73,8 +80,40 @@ def normalize_name(text: str) -> str:
     return " ".join(normalized.split())
 
 
-def _identifier_conflict(video: str | None, subtitle: str | None) -> bool:
+def identifier_conflict(video: str | None, subtitle: str | None) -> bool:
+    """Whether two identifiers of the same kind name different episodes."""
     return bool(video and subtitle and video[0] == subtitle[0] and video != subtitle)
+
+
+def _title(text: str) -> str:
+    """The show name ahead of an episode identifier, without its year."""
+    normalized = unicodedata.normalize("NFKC", text)
+    for pattern in (*_IDENTIFIER_PATTERNS, _DATE_PATTERN):
+        if match := pattern.search(normalized):
+            normalized = normalized[: match.start()]
+            break
+    return normalize_name(_YEAR_PATTERN.sub(" ", normalize_name(normalized)))
+
+
+def _similarity(left: str, right: str) -> float:
+    return max(
+        fuzz.WRatio(left, right),
+        fuzz.token_sort_ratio(left, right),
+        fuzz.token_set_ratio(left, right),
+    )
+
+
+def rank_subtitles(video: Path, subtitles: Iterable[Path]) -> list[Path]:
+    """Subtitles ordered by how likely each is to belong to this video."""
+    name = normalize_name(video.stem)
+    identifier = extract_identifier(video.stem)
+
+    def order(path: Path) -> tuple[bool, float, str]:
+        base = parse_subtitle_tags(path).base_stem
+        same = identifier is not None and extract_identifier(base) == identifier
+        return not same, -_similarity(name, normalize_name(base)), str(path).casefold()
+
+    return sorted(subtitles, key=order)
 
 
 @dataclass(slots=True)
@@ -160,6 +199,34 @@ def _results_for(
     ]
 
 
+def _folder_locator(videos: Sequence[Path]) -> Callable[[Path], Path | None]:
+    """Find the video a generic name like ``Subs/Show.S01E01/2_English.srt`` means."""
+    by_name = _unique_by(videos, lambda path: normalize_name(path.stem))
+    by_identifier = _unique_by(videos, lambda path: extract_identifier(path.stem))
+    inside: defaultdict[Path, list[Path]] = defaultdict(list)
+    for video in videos:
+        for folder in video.parents:
+            inside[folder].append(video)
+
+    def locate(subtitle: Path) -> Path | None:
+        if not is_generic_name(subtitle.stem):
+            return None
+        for folder in list(subtitle.parents)[:_FOLDER_LEVELS]:
+            if video := by_name.get(normalize_name(folder.name)):
+                return video
+            if identifier := extract_identifier(folder.name):
+                # A folder for an episode we do not have belongs to no one.
+                return by_identifier.get(identifier)
+            if contained := inside.get(folder):
+                return contained[0] if len(contained) == 1 else None
+            if not is_generic_name(folder.name):
+                # Named after something else, so nothing above it can tell.
+                return None
+        return None
+
+    return locate
+
+
 def propose_matches(
     videos: Iterable[Path],
     subtitles: Iterable[Path],
@@ -168,7 +235,8 @@ def propose_matches(
 ) -> MatchPlan:
     """Propose a video/subtitle pairing for every video supplied."""
     ordered_videos = sorted(set(videos), key=lambda path: str(path).casefold())
-    groups = build_subtitle_groups(subtitles)
+    supplied = sorted(set(subtitles), key=lambda path: str(path).casefold())
+    groups = build_subtitle_groups(supplied)
     identifiers = {path: extract_identifier(path.stem) for path in ordered_videos}
 
     claimed_videos: set[Path] = set()
@@ -188,7 +256,7 @@ def propose_matches(
         for key in sorted(video_map.keys() & group_map.keys()):
             video = video_map[key]
             group = group_map[key]
-            if _identifier_conflict(identifiers[video], group.identifier):
+            if identifier_conflict(identifiers[video], group.identifier):
                 continue
             claimed_videos.add(video)
             claimed_groups.add(group.key)
@@ -207,7 +275,48 @@ def propose_matches(
         lambda _: "normalized filenames are identical",
     )
 
-    # Tier 3: fuzzy. Greedy, highest score first, still 1:1 video<->group.
+    def attach(
+        video: Path,
+        entries: Iterable[tuple[Path, SubtitleTags]],
+        method: MatchMethod,
+        reason: str,
+    ) -> None:
+        """Add subtitles to a video, never a second take on a variant it has."""
+        found = results.setdefault(video, [])
+        taken = {
+            parse_subtitle_tags(match.subtitle).variant_key
+            for match in found
+            if match.subtitle is not None
+        }
+        fresh = [entry for entry in entries if entry[1].variant_key not in taken]
+        if fresh:
+            group = SubtitleGroup(key="", identifier=None, entries=fresh)
+            found.extend(_results_for(video, group, method, 100.0, (reason,)))
+            claimed_videos.add(video)
+        if not found:
+            del results[video]
+
+    # Tier 3: subtitles whose own names say nothing but whose folder does.
+    locate = _folder_locator(ordered_videos)
+    located: defaultdict[Path, list[tuple[Path, SubtitleTags]]] = defaultdict(list)
+    for group in groups:
+        if group.key in claimed_groups:
+            continue
+        rest: list[tuple[Path, SubtitleTags]] = []
+        for entry in group.entries:
+            if (owner := locate(entry[0])) is not None:
+                located[owner].append(entry)
+            else:
+                rest.append(entry)
+        group.entries = rest
+    for owner, entries in located.items():
+        attach(
+            owner, entries, MatchMethod.FOLDER, "the folder it is in names this video"
+        )
+    # Unclaimed ones are still reported as leftovers, from the scan itself.
+    groups = [group for group in groups if group.entries]
+
+    # Tier 4: fuzzy. Greedy, highest score first, still 1:1 video<->group.
     free_videos = [path for path in ordered_videos if path not in claimed_videos]
     free_groups = [group for group in groups if group.key not in claimed_groups]
     scores: dict[tuple[Path, str], float] = {}
@@ -215,12 +324,8 @@ def propose_matches(
     for video in free_videos:
         left = normalize_name(video.stem)
         for group in free_groups:
-            score = max(
-                fuzz.WRatio(left, group.key),
-                fuzz.token_sort_ratio(left, group.key),
-                fuzz.token_set_ratio(left, group.key),
-            )
-            if _identifier_conflict(identifiers[video], group.identifier):
+            score = _similarity(left, group.key)
+            if identifier_conflict(identifiers[video], group.identifier):
                 if score >= threshold:
                     conflicts[video].append((score, group.key))
             else:
@@ -249,6 +354,26 @@ def propose_matches(
         results[video] = _results_for(
             video, by_key[group_key], MatchMethod.FUZZY, score, tuple(reasons)
         )
+
+    # Languages often come from different release groups, so one episode can own
+    # several differently named groups. The show still has to agree.
+    for identifier, video in _unique_by(ordered_videos, identifiers.get).items():
+        title = _title(video.stem)
+        siblings = [
+            group
+            for group in groups
+            if group.key not in claimed_groups and group.identifier == identifier
+        ]
+        siblings.sort(key=lambda group: -_similarity(video.stem, group.key))
+        for group in siblings:
+            other = _title(group.sample.stem)
+            if title and (not other or fuzz.ratio(title, other) >= DEFAULT_THRESHOLD):
+                attach(
+                    video,
+                    group.entries,
+                    MatchMethod.IDENTIFIER,
+                    f"same episode {identifier} under another release name",
+                )
 
     matches: list[MatchResult] = []
     for video in ordered_videos:
@@ -286,10 +411,6 @@ def propose_matches(
             )
         )
 
-    leftovers = tuple(
-        path
-        for group in groups
-        if group.key not in claimed_groups
-        for path in group.paths
-    )
+    paired = {match.subtitle for match in matches if match.matched}
+    leftovers = tuple(path for path in supplied if path not in paired)
     return MatchPlan(matches=tuple(matches), unmatched_subtitles=leftovers)

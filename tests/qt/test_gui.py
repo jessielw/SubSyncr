@@ -11,12 +11,13 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 import threading
 
-from PySide6.QtCore import QSettings, Qt, QUrl
-from PySide6.QtGui import QDesktopServices, QIcon
+from PySide6.QtCore import QMimeData, QPointF, QSettings, Qt, QUrl
+from PySide6.QtGui import QDesktopServices, QDropEvent, QIcon
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
     QDialog,
+    QFileDialog,
     QMenu,
     QMessageBox,
     QPushButton,
@@ -31,6 +32,7 @@ from subsyncr.core.embedded import Track
 from subsyncr.core.engines import EngineId
 from subsyncr.core.models import (
     JobStatus,
+    OutputPolicy,
     ReferenceKind,
     ReferenceTrack,
     SyncJob,
@@ -45,6 +47,7 @@ from subsyncr.qt.match_view import (
     COLUMN_INCLUDE as MATCH_INCLUDE,
     COLUMN_NOTES as MATCH_NOTES,
     COLUMN_TRACK as MATCH_TRACK,
+    AssignDialog,
     BatchMatchDialog,
 )
 from subsyncr.qt.queue_view import (
@@ -448,7 +451,7 @@ def test_add_job_warns_about_tools_and_rechecks_edited_output(
     dialog = AddJobDialog(options)
     qtbot.addWidget(dialog)
     dialog.reference.set_text(str(folder / "Show.mkv"))
-    dialog.subtitle.set_text(str(folder / "Show.en.srt"))
+    dialog.subtitles.add_paths([folder / "Show.en.srt"])
     assert "Set the FFmpeg folder in Settings" in dialog.hint.text()
     dialog.reference.set_text(str(folder / "Show.srt"))
     assert "FFmpeg" not in dialog.hint.text()
@@ -458,6 +461,144 @@ def test_add_job_warns_about_tools_and_rechecks_edited_output(
     assert not dialog._ok.isEnabled()
     dialog.replace.setChecked(True)
     assert dialog._ok.isEnabled()
+
+
+def _add_job_with(qtbot, reference: Path, *subtitles: Path, **files) -> AddJobDialog:
+    options = SyncOptions()
+    for name, value in files.items():
+        setattr(options.files, name, value)
+    dialog = AddJobDialog(options)
+    qtbot.addWidget(dialog)
+    dialog.reference.set_text(str(reference))
+    dialog.subtitles.add_paths(subtitles)
+    return dialog
+
+
+def test_add_job_queues_every_subtitle_against_one_video(
+    qtbot, media_tree, window: MainWindow, monkeypatch
+) -> None:
+    video = media_tree(["Show.mkv"]) / "Show.mkv"
+    first = media_tree(["Show.en.srt"], subfolder="a") / "Show.en.srt"
+    second = media_tree(["Other.es.srt"], subfolder="b") / "Other.es.srt"
+    dialog = window._build_add_job_dialog(reference=video)
+    qtbot.addWidget(dialog)
+    dialog.subtitles.add_paths([first, second])
+    assert dialog._ok.isEnabled()
+    assert dialog._ok.text() == "Queue 2 jobs"
+
+    monkeypatch.setattr(dialog, "exec", lambda: AddJobDialog.DialogCode.Accepted)
+    window._run_add_job_dialog(dialog)
+    jobs = window.queue.snapshot()
+    assert [job.subtitle_path for job in jobs] == [first, second]
+    assert {job.reference_path for job in jobs} == {video}
+    assert len({job.group_key for job in jobs}) == 1
+    assert [job.language for job in jobs] == ["en", "es"]
+
+
+def test_subtitle_picker_accumulates_and_removes(
+    qtbot, media_tree, monkeypatch
+) -> None:
+    folder = media_tree(["Show.mkv", "a.srt", "b.srt", "c.srt"])
+    dialog = _add_job_with(qtbot, folder / "Show.mkv")
+    picks = [["a.srt", "b.srt"], ["b.srt", "c.srt"], []]
+    monkeypatch.setattr(
+        QFileDialog,
+        "getOpenFileNames",
+        lambda *args: ([str(folder / name) for name in picks.pop(0)], ""),
+    )
+    for _ in range(3):
+        dialog.subtitles.add_button.click()
+    assert [path.name for path in dialog.subtitles.paths()] == [
+        "a.srt",
+        "b.srt",
+        "c.srt",
+    ]
+
+    dialog.subtitles.list.item(0).setSelected(True)
+    dialog.subtitles.list.item(2).setSelected(True)
+    dialog.subtitles.remove_button.click()
+    assert dialog.subtitles.paths() == [folder / "b.srt"]
+    assert dialog.subtitles.list.item(0).text() == "b.srt"
+    dialog.subtitles.list.item(0).setSelected(True)
+    dialog.subtitles.remove_button.click()
+    assert not dialog._ok.isEnabled()
+    assert not dialog.subtitles.remove_button.isEnabled()
+
+
+def test_add_job_output_is_only_editable_for_one_subtitle(qtbot, media_tree) -> None:
+    folder = media_tree(["Show.mkv", "a.srt", "b.srt"])
+    dialog = _add_job_with(qtbot, folder / "Show.mkv", folder / "a.srt")
+    dialog.output.clear()
+    qtbot.keyClicks(dialog.output, str(folder / "mine.srt"))
+    assert dialog.jobs()[0].output_path == folder / "mine.srt"
+
+    dialog.subtitles.add_paths([folder / "b.srt"])
+    assert not dialog.output.isEnabled()
+    assert [job.output_path.name for job in dialog.jobs()] == [
+        "a.synced.srt",
+        "b.synced.srt",
+    ]
+    assert "a.synced.srt" in dialog.subtitles.list.item(0).toolTip()
+
+    dialog.subtitles.list.item(1).setSelected(True)
+    dialog.subtitles.remove_selected()
+    assert dialog.output.isEnabled()
+    assert dialog.output.text() == str(folder / "a.synced.srt")
+
+
+def test_add_job_output_follows_settings(qtbot, media_tree) -> None:
+    videos = media_tree(["One.mkv", "Two.mkv"], subfolder="videos")
+    subtitle = media_tree(["a.en.srt"], subfolder="subs") / "a.en.srt"
+    dialog = _add_job_with(
+        qtbot, videos / "One.mkv", subtitle, output_policy=OutputPolicy.VIDEO_NAME
+    )
+    assert dialog.output.text() == str(videos / "One.en.srt")
+    dialog.reference.set_text(str(videos / "Two.mkv"))
+    assert dialog.output.text() == str(videos / "Two.en.srt")
+    assert dialog.jobs()[0].output_path == videos / "Two.en.srt"
+
+    beside = _add_job_with(
+        qtbot, videos / "One.mkv", subtitle, output_policy=OutputPolicy.BESIDE_VIDEO
+    )
+    assert beside.output.text() == str(videos / "a.en.synced.srt")
+
+    overwrite = _add_job_with(
+        qtbot, videos / "One.mkv", subtitle, output_policy=OutputPolicy.OVERWRITE
+    )
+    assert overwrite.overwrite.isChecked()
+    assert overwrite.backup.isEnabled()
+    assert not overwrite.output.isEnabled()
+    assert overwrite._ok.isEnabled()
+    assert overwrite.jobs()[0].effective_output == subtitle
+    overwrite.overwrite.setChecked(False)
+    assert overwrite.jobs()[0].effective_output.name == "a.en.synced.srt"
+
+
+def test_add_job_blocks_colliding_and_existing_outputs(qtbot, media_tree) -> None:
+    folder = media_tree(["Show.mkv", "a.en.srt", "b.en.srt", "c.srt", "c.synced.srt"])
+    colliding = _add_job_with(
+        qtbot,
+        folder / "Show.mkv",
+        folder / "a.en.srt",
+        folder / "b.en.srt",
+        output_policy=OutputPolicy.VIDEO_NAME,
+    )
+    assert not colliding._ok.isEnabled()
+    assert "another selected subtitle" in colliding.hint.text()
+    assert "and 1 more" in colliding.hint.text()
+
+    existing = _add_job_with(
+        qtbot, folder / "Show.mkv", folder / "a.en.srt", folder / "c.srt"
+    )
+    assert not existing._ok.isEnabled()
+    assert "c.synced.srt" in existing.hint.text()
+    existing.replace.setChecked(True)
+    assert existing._ok.isEnabled()
+
+    reference = _add_job_with(qtbot, folder / "a.en.srt", folder / "a.en.srt")
+    reference.overwrite.setChecked(True)
+    assert not reference._ok.isEnabled()
+    assert "overwrite the reference" in reference.hint.text()
 
 
 def test_uncertain_match_filter_preserves_queue_selection(qtbot, media_tree) -> None:
@@ -691,7 +832,14 @@ def test_dropping_files_opens_a_prefilled_review(
     qtbot, media_tree: Callable[..., Path], window: MainWindow, monkeypatch
 ) -> None:
     """Dropped files should land in the review grid, not a folder scan."""
-    folder = media_tree(["Show.S01E01.mkv", "Show.S01E01.en.srt", "Show.S01E01.es.srt"])
+    folder = media_tree(
+        [
+            "Show.S01E01.mkv",
+            "Show.S01E02.mkv",
+            "Show.S01E01.en.srt",
+            "Show.S01E01.es.srt",
+        ]
+    )
     captured: list[BatchMatchDialog] = []
     monkeypatch.setattr(
         MainWindow, "_run_match_dialog", lambda self, dialog: captured.append(dialog)
@@ -701,26 +849,119 @@ def test_dropping_files_opens_a_prefilled_review(
     assert captured, "a review dialog should have been built"
     dialog = captured[0]
     qtbot.addWidget(dialog)
-    assert dialog.table.rowCount() == 2
+    assert dialog.table.rowCount() == 3
     assert dialog.subtitle_reference.isChecked() is False
     assert {job.reference_path.name for job in dialog.jobs()} == {"Show.S01E01.mkv"}
 
 
-def test_dropping_subtitles_without_a_video_explains_itself(
-    media_tree: Callable[..., Path], window: MainWindow, monkeypatch
+@pytest.mark.parametrize("video", ["Show.mkv", None])
+def test_dropping_subtitles_for_one_video_opens_add_job(
+    qtbot, media_tree, window: MainWindow, monkeypatch, video: str | None
 ) -> None:
-    """Which of several subtitles is the reference is not knowable."""
-    folder = media_tree(["Show.S01E01.en.srt", "Show.S01E01.es.srt"])
+    """With at most one video, names need not match for the pairing to be clear."""
+    names = ["Unrelated name.srt", "other.es.srt"]
+    folder = media_tree([*names, *([video] if video else [])])
+    captured: list[AddJobDialog] = []
+    monkeypatch.setattr(window, "_run_add_job_dialog", captured.append)
+    window._match_dropped_files([folder / name for name in (*names, video) if name])
+
+    dialog = captured[0]
+    qtbot.addWidget(dialog)
+    assert dialog.subtitles.paths() == [folder / name for name in names]
+    assert dialog.reference.text() == (str(folder / video) if video else "")
+    assert len(dialog.jobs()) == 2
+
+
+def test_dropping_unusable_files_explains_itself(
+    media_tree, window: MainWindow, monkeypatch
+) -> None:
+    folder = media_tree(["notes.txt"])
     shown: list[str] = []
     monkeypatch.setattr(
         "subsyncr.qt.main_window.QMessageBox.information",
         lambda *args, **kwargs: shown.append(args[2]),
     )
-    monkeypatch.setattr(
-        MainWindow, "_run_match_dialog", lambda self, dialog: pytest.fail("no dialog")
+    window._match_dropped_files([folder / "notes.txt"])
+    assert shown and "subtitle" in shown[0]
+
+
+def test_files_can_be_dropped_on_add_job(qtbot, media_tree) -> None:
+    folder = media_tree(["Show.S01E01.mkv", "a.srt", "Show.S01E02.srt", "notes.txt"])
+    dialog = AddJobDialog(SyncOptions())
+    qtbot.addWidget(dialog)
+
+    def drop(*names: str) -> None:
+        mime = QMimeData()
+        mime.setUrls([QUrl.fromLocalFile(str(folder / name)) for name in names])
+        dialog.dropEvent(
+            QDropEvent(
+                QPointF(5, 5),
+                Qt.DropAction.CopyAction,
+                mime,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+        )
+
+    drop("a.srt", "notes.txt")
+    drop("Show.S01E01.mkv", "Show.S01E02.srt")
+    assert dialog.reference.text() == str(folder / "Show.S01E01.mkv")
+    assert [path.name for path in dialog.subtitles.paths()] == [
+        "a.srt",
+        "Show.S01E02.srt",
+    ]
+    # Worth a warning, but hand-picked files are still the user's call.
+    assert "Check Show.S01E02.srt" in dialog.hint.text()
+    assert dialog._ok.isEnabled()
+
+
+def test_match_review_pairs_several_subtitles_with_one_video(
+    qtbot, media_tree, window: MainWindow, monkeypatch
+) -> None:
+    folder = media_tree(
+        ["Alpha.mkv", "Beta.mkv", "Beta.srt", "q1.en.srt", "q2.es.srt", "q3.fr.srt"]
     )
-    window._match_dropped_files(sorted(folder.iterdir()))
-    assert shown and "video" in shown[0]
+    dialog = window._build_match_dialog(video_folder=str(folder))
+    qtbot.addWidget(dialog)
+    dialog.scan()
+    assert "3 subtitles matched nothing" in dialog.summary.text()
+    assert not dialog._assign_button.isEnabled()
+    dialog.table.selectRow(0)
+    assert dialog._assign_button.isEnabled()
+
+    def assign(picker: AssignDialog) -> int:
+        for row in range(picker.list.count()):
+            item = picker.list.item(row)
+            item.setSelected("q3" not in item.text())
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(AssignDialog, "exec", assign)
+    dialog._assign_button.click()
+
+    def paired() -> list[tuple[str, str]]:
+        return [
+            (job.reference_path.name, job.subtitle_path.name) for job in dialog.jobs()
+        ]
+
+    assert sorted(paired()) == [
+        ("Alpha.mkv", "q1.en.srt"),
+        ("Alpha.mkv", "q2.es.srt"),
+        ("Beta.mkv", "Beta.srt"),
+    ]
+    assert "1 subtitles matched nothing" in dialog.summary.text()
+
+    # Browsing replaces the row's subtitle and adds the rest, without repeats.
+    dialog.table.selectRow(2)
+    monkeypatch.setattr(
+        QFileDialog,
+        "getOpenFileNames",
+        lambda *args: ([str(folder / "Beta.srt"), str(folder / "q3.fr.srt")], ""),
+    )
+    dialog._choose_button.click()
+    assert paired()[2:] == [("Beta.mkv", "Beta.srt"), ("Beta.mkv", "q3.fr.srt")]
+    assert "matched nothing" not in dialog.summary.text()
+    dialog._clear_button.click()
+    assert "1 subtitles matched nothing" in dialog.summary.text()
 
 
 def test_dropping_a_single_video_opens_add_job_prefilled(
@@ -738,7 +979,7 @@ def test_dropping_a_single_video_opens_add_job_prefilled(
     dialog = captured[0]
     qtbot.addWidget(dialog)
     assert dialog.reference.text() == str(folder / "Show.S01E01.mkv")
-    assert dialog.subtitle.text() == ""
+    assert dialog.subtitles.paths() == []
 
 
 def test_dropping_a_single_subtitle_opens_add_job_prefilled(
@@ -755,7 +996,7 @@ def test_dropping_a_single_subtitle_opens_add_job_prefilled(
     assert captured, "an Add job dialog should have been built"
     dialog = captured[0]
     qtbot.addWidget(dialog)
-    assert dialog.subtitle.text() == str(folder / "Show.S01E01.en.srt")
+    assert dialog.subtitles.paths() == [folder / "Show.S01E01.en.srt"]
     assert dialog.reference.text() == ""
 
 
@@ -833,9 +1074,9 @@ def test_dialog_engine_pick_reaches_the_jobs(
     single = AddJobDialog(options, parent=window)
     qtbot.addWidget(single)
     single.reference.set_text(str(folder / "Show.S01E01.mkv"))
-    single.subtitle.set_text(str(folder / "Show.S01E01.en.srt"))
+    single.subtitles.add_paths([folder / "Show.S01E01.en.srt"])
     single.engine.set_engine(EngineId.LAPSE)
-    assert single.job().options.engine is EngineId.LAPSE
+    assert single.jobs()[0].options.engine is EngineId.LAPSE
     # The template the dialogs were built from is untouched.
     assert options.engine is EngineId.FFSUBSYNC
 
@@ -862,7 +1103,7 @@ def test_accepted_engine_pick_becomes_the_default(
     window.config.sync.engine = EngineId.FFSUBSYNC
     pair = make_job("Show.S01E01")
     dialog = window._build_add_job_dialog(
-        reference=pair.reference_path, subtitle=pair.subtitle_path
+        reference=pair.reference_path, subtitles=[pair.subtitle_path]
     )
     qtbot.addWidget(dialog)
     dialog.engine.set_engine(EngineId.ALASS)
@@ -1052,7 +1293,7 @@ def test_add_job_blocks_a_pair_no_engine_can_sync(
     dialog = AddJobDialog(_subtitle_reference_options(window), parent=window)
     qtbot.addWidget(dialog)
     dialog.reference.set_text(str(folder / "Show.S01E01.srt"))
-    dialog.subtitle.set_text(str(folder / "Show.S01E01.en.srt"))
+    dialog.subtitles.add_paths([folder / "Show.S01E01.en.srt"])
     assert dialog._ok.isEnabled()
 
     dialog.engine.set_engine(EngineId.AUTOSUBSYNC)
@@ -1068,7 +1309,7 @@ def test_add_job_warns_but_allows_a_fallback(
     dialog = AddJobDialog(options, parent=window)
     qtbot.addWidget(dialog)
     dialog.reference.set_text(str(folder / "Show.S01E01.srt"))
-    dialog.subtitle.set_text(str(folder / "Show.S01E01.en.srt"))
+    dialog.subtitles.add_paths([folder / "Show.S01E01.en.srt"])
     dialog.engine.set_engine(EngineId.AUTOSUBSYNC)
     assert dialog._ok.isEnabled()
     assert "alass will run instead" in dialog.hint.text()

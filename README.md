@@ -59,7 +59,10 @@ Example review using sample filenames. The app also has a dark theme:
   confidence, and why - including a warning when the runner-up was close.
 - **One video, many subtitles.** `ep.en.srt`, `ep.es.srt` and `ep.en.forced.srt`
   all pair with the same video instead of competing for it, and all sync from a
-  single audio extraction.
+  single audio extraction. When names do not match, **Add job** takes one video
+  and any subtitles you pick, from any folders.
+- **Reads the usual release layouts.** `Subs/Show.S01E01/2_English.srt` pairs by
+  its folder, and anything left over can be assigned from the review.
 - **A real queue.** Parallel by default, per-job cancellation, retry,
   crash-recoverable pending work, one GUI per data folder, and searchable history with offsets and scores.
 - **Four engines with a fallback chain.** Pick ffsubsync, alass, lapse or
@@ -78,9 +81,9 @@ Example review using sample filenames. The app also has a dark theme:
 - **Fast mode** for long references: sample segments instead of decoding in full.
 - **Subtitle-to-subtitle alignment.** Align against a known-good subtitle
   instead of audio: no ffmpeg, and four episodes in well under a second.
-- **Drag and drop.** Drop folders, or a full set of files, on the window to
-  open a pre-filled review; drop a single video or a single subtitle and
-  Add job opens with that file already filled in.
+- **Drag and drop.** Drop folders, or files for several videos, on the window to
+  open a pre-filled review. Drop one video with its subtitles, or subtitles
+  alone, and Add job opens with them already filled in, whatever their names.
 - **Light and dark, following the OS** or pinned in Settings, with icons and
   status colours that re-tint live rather than staying stuck at whatever the
   scheme was on launch.

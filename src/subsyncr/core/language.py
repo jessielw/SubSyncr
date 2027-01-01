@@ -184,10 +184,30 @@ def parse_subtitle_tags(path: Path | str) -> SubtitleTags:
         else:
             sdh = True
 
+    # "English.srt" inside a video's own folder is all tag and no title. Short
+    # codes are left alone: "It.srt" is more likely a film than Italian.
+    if language is None and len(stem) > 3:
+        language = _LANGUAGES.get(stem.casefold())
+
     if language is not None and region is not None:
         language = f"{language}-{region}"
 
     return SubtitleTags(language=language, forced=forced, sdh=sdh, base_stem=stem)
+
+
+_GENERIC_WORDS = (
+    _FORCED_TOKENS
+    | _SDH_TOKENS
+    | {"sub", "subs", "subtitle", "subtitles", "track", "full", "und"}
+)
+
+
+def is_generic_name(name: str) -> bool:
+    """True for a name like ``2_English`` or ``Subs`` that identifies no title."""
+    words = re.findall(r"[^\W_]+", unicodedata.normalize("NFKC", name).casefold())
+    return all(
+        word.isdigit() or word in _GENERIC_WORDS or word in _LANGUAGES for word in words
+    )
 
 
 def strip_tags(path: Path | str) -> str:

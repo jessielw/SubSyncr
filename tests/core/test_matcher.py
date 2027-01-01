@@ -10,6 +10,7 @@ from subsyncr.core.matcher import (
     extract_identifier,
     normalize_name,
     propose_matches,
+    rank_subtitles,
 )
 from subsyncr.core.models import MatchMethod, SyncOptions
 from subsyncr.core.planner import jobs_from_matches
@@ -191,3 +192,91 @@ def test_subtitle_references_can_be_scanned(media_tree: Tree) -> None:
         "Show.S01E01.en.srt",
         "Show.S01E01.es.srt",
     }
+
+
+def _pairs(plan) -> set[tuple[str, str]]:
+    return {
+        (match.video.name, str(Path(match.subtitle.parent.name) / match.subtitle.name))
+        for match in plan.matches
+        if match.matched and match.subtitle is not None
+    }
+
+
+def test_generic_subtitles_match_by_their_episode_folder(media_tree: Tree) -> None:
+    """Season packs keep 2_English.srt in a folder named after each episode."""
+    root = media_tree(
+        [
+            "Show.S01E01.1080p-GRP.mkv",
+            "Show.S01E02.1080p-GRP.mkv",
+            "Subs/Show.S01E01.1080p-GRP/2_English.srt",
+            "Subs/Show.S01E01.1080p-GRP/3_French.srt",
+            "Subs/Show.S01E02.1080p-GRP/2_English.srt",
+            "Subs/Show.S01E03.1080p-GRP/2_English.srt",
+        ]
+    )
+    plan = propose_matches(scan_media(root), scan_subtitles(root))
+    first, second = "Show.S01E01.1080p-GRP", "Show.S01E02.1080p-GRP"
+    assert _pairs(plan) == {
+        (f"{first}.mkv", str(Path(first) / "2_English.srt")),
+        (f"{first}.mkv", str(Path(first) / "3_French.srt")),
+        (f"{second}.mkv", str(Path(second) / "2_English.srt")),
+    }
+    assert {match.method for match in plan.matches} == {MatchMethod.FOLDER}
+    # An episode with no video stays visible rather than landing on another.
+    assert [path.parent.name for path in plan.unmatched_subtitles] == [
+        "Show.S01E03.1080p-GRP"
+    ]
+
+
+def test_generic_subtitles_match_the_only_video_beside_them(media_tree: Tree) -> None:
+    root = media_tree(
+        [
+            "Alpha (2020)/Alpha.mkv",
+            "Alpha (2020)/Subs/English.srt",
+            "Beta (2021)/Beta.mkv",
+            "Beta (2021)/Subs/Spanish.srt",
+        ]
+    )
+    plan = propose_matches(scan_media(root), scan_subtitles(root))
+    assert [(m.video.name, m.language) for m in plan.matches] == [
+        ("Alpha.mkv", "en"),
+        ("Beta.mkv", "es"),
+    ]
+    assert not plan.unmatched_subtitles
+
+
+def test_generic_subtitles_are_not_guessed_between_videos(media_tree: Tree) -> None:
+    root = media_tree(["Alpha.mkv", "Beta.mkv", "Subs/2_English.srt"])
+    plan = propose_matches(scan_media(root), scan_subtitles(root))
+    assert not plan.matched
+    lone = media_tree(["Alpha.mkv", "Gamma Film/Subs/2_English.srt"], subfolder="other")
+    plan = propose_matches(scan_media(lone), scan_subtitles(lone))
+    assert not plan.matched
+
+
+def test_one_episode_takes_languages_from_several_releases() -> None:
+    video = Path("Some.Show.S01E01.1080p.BluRay-AAA.mkv")
+    english = Path("Some.Show.S01E01.WEB-BBB.en.srt")
+    spanish = Path("Some Show 1x01 CCC.es.srt")
+    second_english = Path("Some.Show.S01E01.HDTV-DDD.en.srt")
+    other_show = Path("Nothing.Alike.S01E01.fr.srt")
+    plan = propose_matches([video], [english, spanish, second_english, other_show])
+    assert sorted(m.language or "" for m in plan.matched) == ["en", "es"]
+    assert other_show in plan.unmatched_subtitles
+    assert len(plan.unmatched_subtitles) == 2
+
+
+def test_a_title_that_is_a_language_code_is_not_a_language() -> None:
+    (match,) = propose_matches([Path("It.mkv")], [Path("It.srt")]).matches
+    assert match.method is MatchMethod.EXACT
+    assert match.language is None
+
+
+def test_ranking_puts_the_same_episode_first() -> None:
+    subtitles = [Path("Show.S01E01.srt"), Path("zz 1x02.srt"), Path("Other.srt")]
+    ranked = rank_subtitles(Path("Show.S01E02.mkv"), subtitles)
+    assert [path.name for path in ranked] == [
+        "zz 1x02.srt",
+        "Show.S01E01.srt",
+        "Other.srt",
+    ]
